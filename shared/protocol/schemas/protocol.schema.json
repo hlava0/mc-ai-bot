@@ -1,0 +1,1691 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "BotHello": {
+      "properties": {
+        "active_checkpoint": {
+          "type": "string"
+        },
+        "combat_ruleset": {
+          "$ref": "#/definitions/CombatRuleset"
+        },
+        "engine_version": {
+          "type": "string"
+        },
+        "legitimacy": {
+          "$ref": "#/definitions/LegitimacyAttestation"
+        },
+        "mc_version": {
+          "type": "string"
+        },
+        "profile_name": {
+          "type": "string"
+        },
+        "simulation_mode": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "active_checkpoint",
+        "combat_ruleset",
+        "engine_version",
+        "legitimacy",
+        "mc_version",
+        "profile_name",
+        "simulation_mode"
+      ],
+      "type": "object"
+    },
+    "BotLifecycleState": {
+      "enum": [
+        "starting",
+        "idle",
+        "connecting",
+        "in_lobby",
+        "in_queue",
+        "playing",
+        "paused",
+        "stopping",
+        "error"
+      ],
+      "type": "string"
+    },
+    "BotMind": {
+      "description": "Complete persistent mind, memory, persona, and reputation graph per bot.",
+      "properties": {
+        "bot_id": {
+          "type": "string"
+        },
+        "bot_name": {
+          "type": "string"
+        },
+        "memory": {
+          "$ref": "#/definitions/EpisodicMemory"
+        },
+        "persona": {
+          "$ref": "#/definitions/BotPersona"
+        },
+        "reputations": {
+          "additionalProperties": {
+            "$ref": "#/definitions/PlayerReputation"
+          },
+          "type": "object"
+        },
+        "updated_at_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bot_id",
+        "bot_name",
+        "memory",
+        "persona",
+        "reputations",
+        "updated_at_ms"
+      ],
+      "type": "object"
+    },
+    "BotPersona": {
+      "description": "Unique identity and personality profile of a bot.",
+      "properties": {
+        "bio": {
+          "type": "string"
+        },
+        "codename": {
+          "type": "string"
+        },
+        "commander": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "speech_style": {
+          "type": "string"
+        },
+        "traits": {
+          "$ref": "#/definitions/PersonaTraits"
+        }
+      },
+      "required": [
+        "bio",
+        "codename",
+        "commander",
+        "role",
+        "speech_style",
+        "traits"
+      ],
+      "type": "object"
+    },
+    "BotStateEvent": {
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "server_address": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/definitions/BotLifecycleState"
+        }
+      },
+      "required": [
+        "reason",
+        "state"
+      ],
+      "type": "object"
+    },
+    "CheckpointInfo": {
+      "properties": {
+        "algorithm": {
+          "$ref": "#/definitions/RlAlgorithm"
+        },
+        "created_at_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "ewc_penalty": {
+          "format": "float",
+          "type": "number"
+        },
+        "file_size_bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "kl_divergence": {
+          "format": "float",
+          "type": "number"
+        },
+        "mean_reward": {
+          "format": "float",
+          "type": "number"
+        },
+        "onnx_path": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "algorithm",
+        "created_at_ms",
+        "ewc_penalty",
+        "file_size_bytes",
+        "kl_divergence",
+        "mean_reward",
+        "onnx_path",
+        "sha256",
+        "version"
+      ],
+      "type": "object"
+    },
+    "CheckpointPromotion": {
+      "properties": {
+        "onnx_path": {
+          "type": "string"
+        },
+        "rollback": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "onnx_path",
+        "rollback",
+        "version"
+      ],
+      "type": "object"
+    },
+    "CheckpointSwapped": {
+      "properties": {
+        "active_version": {
+          "type": "string"
+        },
+        "onnx_path": {
+          "type": "string"
+        },
+        "previous_version": {
+          "type": "string"
+        },
+        "swap_latency_us": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "zero_disconnect": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "active_version",
+        "onnx_path",
+        "previous_version",
+        "swap_latency_us",
+        "zero_disconnect"
+      ],
+      "type": "object"
+    },
+    "CombatRuleset": {
+      "enum": [
+        "era1_8",
+        "era1_9_plus"
+      ],
+      "type": "string"
+    },
+    "CombatToggles": {
+      "properties": {
+        "enable_crystal_safety": {
+          "type": "boolean"
+        },
+        "enable_jump_reset": {
+          "type": "boolean"
+        },
+        "enable_mlg_water": {
+          "type": "boolean"
+        },
+        "enable_rod_combo": {
+          "type": "boolean"
+        },
+        "enable_s_tap": {
+          "type": "boolean"
+        },
+        "enable_shield_axe_swap": {
+          "type": "boolean"
+        },
+        "enable_speed_bridge": {
+          "type": "boolean"
+        },
+        "enable_sprint_crits": {
+          "type": "boolean"
+        },
+        "enable_w_tap": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enable_crystal_safety",
+        "enable_jump_reset",
+        "enable_mlg_water",
+        "enable_rod_combo",
+        "enable_s_tap",
+        "enable_shield_axe_swap",
+        "enable_speed_bridge",
+        "enable_sprint_crits",
+        "enable_w_tap"
+      ],
+      "type": "object"
+    },
+    "CommandAck": {
+      "properties": {
+        "command_id": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "command_id",
+        "message",
+        "ok"
+      ],
+      "type": "object"
+    },
+    "ConversationEntry": {
+      "properties": {
+        "bot_reply": {
+          "type": "string"
+        },
+        "sender": {
+          "type": "string"
+        },
+        "timestamp_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "user_message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bot_reply",
+        "sender",
+        "timestamp_ms",
+        "user_message"
+      ],
+      "type": "object"
+    },
+    "EpisodicMemory": {
+      "properties": {
+        "conversation_history": {
+          "items": {
+            "$ref": "#/definitions/ConversationEntry"
+          },
+          "type": "array"
+        },
+        "personal_waypoints": {
+          "additionalProperties": {
+            "items": {
+              "format": "float",
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "type": "object"
+        },
+        "recent_orders": {
+          "items": {
+            "$ref": "#/definitions/OrderEntry"
+          },
+          "type": "array"
+        },
+        "remembered_facts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "conversation_history",
+        "personal_waypoints",
+        "recent_orders",
+        "remembered_facts"
+      ],
+      "type": "object"
+    },
+    "HealingTriggers": {
+      "properties": {
+        "gapple_hp_threshold": {
+          "format": "float",
+          "type": "number"
+        },
+        "pearl_escape_hp_threshold": {
+          "format": "float",
+          "type": "number"
+        },
+        "retreat_hp_threshold": {
+          "format": "float",
+          "type": "number"
+        },
+        "splash_potion_hp_threshold": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "gapple_hp_threshold",
+        "pearl_escape_hp_threshold",
+        "retreat_hp_threshold",
+        "splash_potion_hp_threshold"
+      ],
+      "type": "object"
+    },
+    "HotbarSlotPriority": {
+      "properties": {
+        "item_kind": {
+          "type": "string"
+        },
+        "priority": {
+          "format": "uint8",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "slot": {
+          "format": "uint8",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "item_kind",
+        "priority",
+        "slot"
+      ],
+      "type": "object"
+    },
+    "KnowledgeChunkPayload": {
+      "properties": {
+        "chunk_id": {
+          "type": "string"
+        },
+        "embedding": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "heading": {
+          "type": "string"
+        },
+        "relevance_score": {
+          "format": "float",
+          "type": "number"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "chunk_id",
+        "embedding",
+        "heading",
+        "relevance_score",
+        "tags",
+        "text"
+      ],
+      "type": "object"
+    },
+    "KnowledgeInjection": {
+      "properties": {
+        "chunks": {
+          "items": {
+            "$ref": "#/definitions/KnowledgeChunkPayload"
+          },
+          "type": "array"
+        },
+        "doc_id": {
+          "type": "string"
+        },
+        "replace_existing": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "chunks",
+        "doc_id",
+        "replace_existing",
+        "title"
+      ],
+      "type": "object"
+    },
+    "LegitimacyAttestation": {
+      "description": "Static + runtime attestation that the bot-engine obeys strict anti-cheat boundaries.",
+      "properties": {
+        "fov_degrees": {
+          "format": "float",
+          "type": "number"
+        },
+        "human_motor_trajectory_enforced": {
+          "type": "boolean"
+        },
+        "line_of_sight_required": {
+          "type": "boolean"
+        },
+        "max_cps_cap": {
+          "format": "float",
+          "type": "number"
+        },
+        "max_reach_blocks": {
+          "format": "float",
+          "type": "number"
+        },
+        "max_reaction_latency_ms": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "min_reaction_latency_ms": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "packet_spoofing_disabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "fov_degrees",
+        "human_motor_trajectory_enforced",
+        "line_of_sight_required",
+        "max_cps_cap",
+        "max_reach_blocks",
+        "max_reaction_latency_ms",
+        "min_reaction_latency_ms",
+        "packet_spoofing_disabled"
+      ],
+      "type": "object"
+    },
+    "LegitimacyReport": {
+      "description": "Per-frame legitimacy metrics verified inside bot-engine before emitting any motor event.",
+      "properties": {
+        "compliant": {
+          "type": "boolean"
+        },
+        "cps_variance_ok": {
+          "type": "boolean"
+        },
+        "human_reaction_ms": {
+          "format": "float",
+          "type": "number"
+        },
+        "last_reach_blocks": {
+          "format": "float",
+          "type": "number"
+        },
+        "last_target_has_los": {
+          "type": "boolean"
+        },
+        "last_target_in_fov": {
+          "type": "boolean"
+        },
+        "violations_blocked": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "compliant",
+        "cps_variance_ok",
+        "human_reaction_ms",
+        "last_reach_blocks",
+        "last_target_has_los",
+        "last_target_in_fov",
+        "violations_blocked"
+      ],
+      "type": "object"
+    },
+    "LifecycleCommand": {
+      "oneOf": [
+        {
+          "properties": {
+            "action": {
+              "enum": [
+                "start"
+              ],
+              "type": "string"
+            },
+            "server_address": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "simulation_mode": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "action",
+            "simulation_mode"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "action": {
+              "enum": [
+                "pause"
+              ],
+              "type": "string"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "action": {
+              "enum": [
+                "stop"
+              ],
+              "type": "string"
+            },
+            "graceful": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "action",
+            "graceful"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "action": {
+              "enum": [
+                "join_server"
+              ],
+              "type": "string"
+            },
+            "auth_username": {
+              "type": "string"
+            },
+            "host": {
+              "type": "string"
+            },
+            "mc_version": {
+              "type": "string"
+            },
+            "port": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "ruleset": {
+              "$ref": "#/definitions/CombatRuleset"
+            }
+          },
+          "required": [
+            "action",
+            "auth_username",
+            "host",
+            "mc_version",
+            "port",
+            "ruleset"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "action": {
+              "enum": [
+                "run_macro"
+              ],
+              "type": "string"
+            },
+            "commands": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "delay_ms": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "macro_name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "commands",
+            "delay_ms",
+            "macro_name"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "LlmModelConfig": {
+      "description": "Fast language-model configuration for natural-language chat control.",
+      "properties": {
+        "api_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "api_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_tokens": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "thinking_budget": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "thinking_level": {
+          "default": "medium",
+          "type": "string"
+        },
+        "timeout_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_tokens",
+        "model",
+        "provider",
+        "timeout_ms"
+      ],
+      "type": "object"
+    },
+    "OpponentRule": {
+      "properties": {
+        "aggression_bias": {
+          "format": "float",
+          "type": "number"
+        },
+        "match_tag": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "string"
+        },
+        "preferred_tactic": {
+          "type": "string"
+        },
+        "rule_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "aggression_bias",
+        "match_tag",
+        "notes",
+        "preferred_tactic",
+        "rule_id"
+      ],
+      "type": "object"
+    },
+    "OrderEntry": {
+      "properties": {
+        "directive": {
+          "type": "string"
+        },
+        "order": {
+          "type": "string"
+        },
+        "sender": {
+          "type": "string"
+        },
+        "timestamp_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "directive",
+        "order",
+        "sender",
+        "timestamp_ms"
+      ],
+      "type": "object"
+    },
+    "PersonaTraits": {
+      "description": "Behavioral traits (0.0..=1.0) shaping combat posture, speech, and caution.",
+      "properties": {
+        "aggression": {
+          "format": "float",
+          "type": "number"
+        },
+        "caution": {
+          "format": "float",
+          "type": "number"
+        },
+        "chattiness": {
+          "format": "float",
+          "type": "number"
+        },
+        "loyalty": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "aggression",
+        "caution",
+        "chattiness",
+        "loyalty"
+      ],
+      "type": "object"
+    },
+    "PlayerReputation": {
+      "properties": {
+        "is_commander": {
+          "type": "boolean"
+        },
+        "losses_against": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "notes": {
+          "type": "string"
+        },
+        "player_name": {
+          "type": "string"
+        },
+        "times_attacked_leader": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "times_attacked_us": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "times_geared_us": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "trust_score": {
+          "format": "float",
+          "type": "number"
+        },
+        "wins_against": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "is_commander",
+        "losses_against",
+        "notes",
+        "player_name",
+        "times_attacked_leader",
+        "times_attacked_us",
+        "times_geared_us",
+        "trust_score",
+        "wins_against"
+      ],
+      "type": "object"
+    },
+    "ProtocolPayload": {
+      "description": "Discriminated union of all protocol messages.",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/BotHello"
+            },
+            "type": {
+              "enum": [
+                "hello"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "properties": {
+                "nonce": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "nonce"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "enum": [
+                "ping"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "properties": {
+                "nonce": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "nonce"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "enum": [
+                "pong"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/LifecycleCommand"
+            },
+            "type": {
+              "enum": [
+                "lifecycle_command"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/BotStateEvent"
+            },
+            "type": {
+              "enum": [
+                "state_changed"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/CommandAck"
+            },
+            "type": {
+              "enum": [
+                "command_ack"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/TelemetryFrame"
+            },
+            "type": {
+              "enum": [
+                "telemetry"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/TrainingTrigger"
+            },
+            "type": {
+              "enum": [
+                "trigger_training"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/TrainingProgress"
+            },
+            "type": {
+              "enum": [
+                "training_progress"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/CheckpointPromotion"
+            },
+            "type": {
+              "enum": [
+                "promote_checkpoint"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/CheckpointSwapped"
+            },
+            "type": {
+              "enum": [
+                "checkpoint_swapped"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/KnowledgeInjection"
+            },
+            "type": {
+              "enum": [
+                "inject_knowledge"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/TacticalRuleSet"
+            },
+            "type": {
+              "enum": [
+                "inject_tactical_rules"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "properties": {
+                "message": {
+                  "type": "string"
+                },
+                "sender": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "message",
+                "sender"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "enum": [
+                "chat_directive"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "properties": {
+                "backend": {
+                  "type": "string"
+                },
+                "bot_reply": {
+                  "type": "string"
+                },
+                "directive": {
+                  "type": "string"
+                },
+                "latency_ms": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "sender": {
+                  "type": "string"
+                },
+                "user_message": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "backend",
+                "bot_reply",
+                "directive",
+                "latency_ms",
+                "sender",
+                "user_message"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "enum": [
+                "chat_reply"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/LlmModelConfig"
+            },
+            "type": {
+              "enum": [
+                "llm_config_update"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/BotMind"
+            },
+            "type": {
+              "enum": [
+                "sync_mind"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/BotMind"
+            },
+            "type": {
+              "enum": [
+                "update_mind"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "data",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RlAlgorithm": {
+      "enum": [
+        "ppo",
+        "grpo"
+      ],
+      "type": "string"
+    },
+    "SpacingThresholds": {
+      "properties": {
+        "crystal_safe_radius_blocks": {
+          "format": "float",
+          "type": "number"
+        },
+        "disengage_blocks": {
+          "format": "float",
+          "type": "number"
+        },
+        "optimal_engage_blocks": {
+          "format": "float",
+          "type": "number"
+        },
+        "projectile_min_blocks": {
+          "format": "float",
+          "type": "number"
+        },
+        "strafe_switch_distance": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "crystal_safe_radius_blocks",
+        "disengage_blocks",
+        "optimal_engage_blocks",
+        "projectile_min_blocks",
+        "strafe_switch_distance"
+      ],
+      "type": "object"
+    },
+    "TacticalRuleSet": {
+      "properties": {
+        "combat_toggles": {
+          "$ref": "#/definitions/CombatToggles"
+        },
+        "healing": {
+          "$ref": "#/definitions/HealingTriggers"
+        },
+        "hotbar_priorities": {
+          "items": {
+            "$ref": "#/definitions/HotbarSlotPriority"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "opponent_rules": {
+          "items": {
+            "$ref": "#/definitions/OpponentRule"
+          },
+          "type": "array"
+        },
+        "ruleset_id": {
+          "type": "string"
+        },
+        "spacing": {
+          "$ref": "#/definitions/SpacingThresholds"
+        }
+      },
+      "required": [
+        "combat_toggles",
+        "healing",
+        "hotbar_priorities",
+        "opponent_rules",
+        "ruleset_id",
+        "spacing"
+      ],
+      "type": "object"
+    },
+    "TelemetryFrame": {
+      "properties": {
+        "absorption": {
+          "format": "float",
+          "type": "number"
+        },
+        "active_knowledge_doc_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "active_onnx_path": {
+          "type": "string"
+        },
+        "active_onnx_version": {
+          "type": "string"
+        },
+        "active_rule_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "active_tactic": {
+          "type": "string"
+        },
+        "combat_ruleset": {
+          "$ref": "#/definitions/CombatRuleset"
+        },
+        "cps": {
+          "format": "float",
+          "type": "number"
+        },
+        "cumulative_reward": {
+          "format": "float",
+          "type": "number"
+        },
+        "deaths": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "decision_rationale": {
+          "type": "string"
+        },
+        "episode_reward": {
+          "format": "float",
+          "type": "number"
+        },
+        "hit_accuracy_pct": {
+          "format": "float",
+          "type": "number"
+        },
+        "hp": {
+          "format": "float",
+          "type": "number"
+        },
+        "hunger": {
+          "format": "uint8",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "kd_ratio": {
+          "format": "float",
+          "type": "number"
+        },
+        "kills": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "legitimacy": {
+          "$ref": "#/definitions/LegitimacyReport"
+        },
+        "losses": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "mean_angular_velocity_deg_s": {
+          "format": "float",
+          "type": "number"
+        },
+        "pitch_deg": {
+          "format": "float",
+          "type": "number"
+        },
+        "position": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "reaction_latency_ms": {
+          "format": "float",
+          "type": "number"
+        },
+        "replay_buffer_size": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/definitions/BotLifecycleState"
+        },
+        "target_distance": {
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "tick": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "win_rate_pct": {
+          "format": "float",
+          "type": "number"
+        },
+        "wins": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "yaw_deg": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "absorption",
+        "active_knowledge_doc_ids",
+        "active_onnx_path",
+        "active_onnx_version",
+        "active_rule_ids",
+        "active_tactic",
+        "combat_ruleset",
+        "cps",
+        "cumulative_reward",
+        "deaths",
+        "decision_rationale",
+        "episode_reward",
+        "hit_accuracy_pct",
+        "hp",
+        "hunger",
+        "kd_ratio",
+        "kills",
+        "legitimacy",
+        "losses",
+        "mean_angular_velocity_deg_s",
+        "pitch_deg",
+        "position",
+        "reaction_latency_ms",
+        "replay_buffer_size",
+        "state",
+        "tick",
+        "win_rate_pct",
+        "wins",
+        "yaw_deg"
+      ],
+      "type": "object"
+    },
+    "TrainingProgress": {
+      "properties": {
+        "algorithm": {
+          "$ref": "#/definitions/RlAlgorithm"
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "epoch": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ewc_penalty": {
+          "format": "float",
+          "type": "number"
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "kl_divergence": {
+          "format": "float",
+          "type": "number"
+        },
+        "mean_episode_reward": {
+          "format": "float",
+          "type": "number"
+        },
+        "policy_loss": {
+          "format": "float",
+          "type": "number"
+        },
+        "produced_checkpoint": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CheckpointInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "total_epochs": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "value_loss": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "algorithm",
+        "completed",
+        "epoch",
+        "ewc_penalty",
+        "job_id",
+        "kl_divergence",
+        "mean_episode_reward",
+        "policy_loss",
+        "total_epochs",
+        "value_loss"
+      ],
+      "type": "object"
+    },
+    "TrainingTrigger": {
+      "properties": {
+        "algorithm": {
+          "$ref": "#/definitions/RlAlgorithm"
+        },
+        "auto_promote": {
+          "type": "boolean"
+        },
+        "batch_size": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "checkpoint_tag": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "epochs": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "ewc_lambda": {
+          "format": "float",
+          "type": "number"
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "kl_beta": {
+          "format": "float",
+          "type": "number"
+        },
+        "learning_rate": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "algorithm",
+        "auto_promote",
+        "batch_size",
+        "epochs",
+        "ewc_lambda",
+        "job_id",
+        "kl_beta",
+        "learning_rate"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Top-level wire envelope for all IPC / WebSocket messages between bot-manager and bot-engine.",
+  "properties": {
+    "bot_id": {
+      "type": "string"
+    },
+    "message_id": {
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/definitions/ProtocolPayload"
+    },
+    "protocol_version": {
+      "type": "string"
+    },
+    "timestamp_ms": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "bot_id",
+    "message_id",
+    "payload",
+    "protocol_version",
+    "timestamp_ms"
+  ],
+  "title": "ProtocolEnvelope",
+  "type": "object"
+}

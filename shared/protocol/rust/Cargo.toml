@@ -1,0 +1,11 @@
+[package]
+name = "mc-bot-protocol"
+version = "1.0.0"
+edition = "2021"
+description = "Shared IPC/WebSocket protocol contract between bot-engine and bot-manager"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+schemars = { version = "0.8", features = ["derive"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }

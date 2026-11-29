@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "shared/protocol/rust",
+    "bot-engine",
+    "bot-manager",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"

@@ -1,0 +1,1183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>MC Bot Fleet Control Plane</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Control Bar -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
+            <path d="M2 17l10 5 10-5"></path>
+            <path d="M2 12l10 5 10-5"></path>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>MC Bot Fleet Control Plane</h1>
+          <span class="brand-subtitle">Legitimate Motor &amp; ONNX RL Orchestrator</span>
+        </div>
+      </div>
+
+      <div class="topbar-status">
+        <div class="status-chip" id="ws-status-badge" title="WebSocket stream status">
+          <span class="pulse-dot dot-amber" id="ws-status-dot"></span>
+          <span class="mono" id="ws-status-text">WS: CONNECTING</span>
+        </div>
+        <div class="status-chip" id="protocol-badge" title="Shared mc-bot-protocol version">
+          <span class="chip-label">PROTO</span>
+          <span class="mono" id="protocol-version">v1.0.0</span>
+        </div>
+        <div class="status-chip" id="active-bots-badge" title="Connected / total bots in fleet">
+          <span class="chip-label">FLEET</span>
+          <span class="mono" id="active-bots-count">0 / 0 Active</span>
+        </div>
+        <button type="button" class="btn btn-primary" id="btn-open-new-bot">
+          <span aria-hidden="true">+</span> New Bot Profile
+        </button>
+      </div>
+    </header>
+
+    <!-- Workspace Grid: Fleet Sidebar + Main Control Area -->
+    <div class="workspace-grid">
+      <!-- Fleet Sidebar -->
+      <aside class="fleet-sidebar" aria-label="Bot Fleet">
+        <div class="sidebar-header">
+          <div>
+            <h2>Bot Fleet</h2>
+            <p class="sidebar-hint" id="engine-binary-hint">Engine: checking...</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-fleet" title="Refresh fleet state">
+            Sync
+          </button>
+        </div>
+
+        <div class="fleet-list" id="fleet-list" role="list">
+          <div class="empty-inline">Loading bot profiles...</div>
+        </div>
+      </aside>
+
+      <!-- Main Workspace -->
+      <main class="main-panel">
+        <!-- Selected Bot Banner -->
+        <section class="selected-bot-bar" id="selected-bot-bar" aria-label="Selected Bot Summary">
+          <div class="selected-bot-identity">
+            <div class="selected-bot-title-row">
+              <h2 id="sel-bot-name">No Bot Selected</h2>
+              <span class="state-pill state-idle" id="sel-bot-state">IDLE</span>
+              <span class="badge badge-ruleset" id="sel-bot-ruleset">--</span>
+              <span class="badge badge-sim hidden" id="sel-bot-sim">SIMULATION</span>
+            </div>
+            <div class="selected-bot-meta mono" id="sel-bot-meta">
+              Create or select a bot profile from the fleet sidebar to inspect live telemetry and overrides.
+            </div>
+          </div>
+
+          <div class="selected-bot-coords mono" id="sel-bot-spatial">
+            <div class="spatial-item"><span class="muted">POS</span> <span id="sel-pos">0.0, 0.0, 0.0</span></div>
+            <div class="spatial-item"><span class="muted">YAW/PITCH</span> <span id="sel-angles">0.0° / 0.0°</span></div>
+            <div class="spatial-item"><span class="muted">TARGET</span> <span id="sel-target-dist">--</span></div>
+            <div class="spatial-item"><span class="muted">REPLAY</span> <span id="sel-replay-size">0</span></div>
+          </div>
+        </section>
+
+        <!-- Navigation Tabs -->
+        <nav class="tab-bar" role="tablist" aria-label="Control Plane Views">
+          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="telemetry">
+            1. Live Telemetry &amp; Legitimacy
+          </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="knowledge">
+            2. Knowledge &amp; Strategy Ingestion
+          </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="rules">
+            3. Live Tactical Overrides
+          </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="training">
+            4. RL Training &amp; Checkpoints
+          </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="mind">
+            5. Mind &amp; Character
+          </button>
+        </nav>
+
+        <!-- TAB 1: Live Telemetry & Legitimacy Dashboard -->
+        <section class="tab-panel active" id="tab-telemetry" role="tabpanel">
+          <div class="no-bot-overlay hidden" id="telemetry-no-bot">
+            <div class="empty-card">
+              <h3>No Bot Selected</h3>
+              <p>Select an existing bot from the fleet sidebar or create a new bot profile to view real-time telemetry, legitimacy compliance, and planner logs.</p>
+              <button type="button" class="btn btn-primary" data-action="open-new-bot">+ Create Bot Profile</button>
+            </div>
+          </div>
+
+          <div id="telemetry-content">
+            <!-- KPI Cards Grid -->
+            <div class="kpi-grid">
+              <!-- HP + Absorption -->
+              <article class="kpi-card">
+                <div class="kpi-head">
+                  <span class="kpi-label">Vitality (HP + Absorption)</span>
+                  <span class="mono kpi-sub" id="kpi-hp-text">0.0 / 20.0</span>
+                </div>
+                <div class="progress-track hp-track">
+                  <div class="progress-fill hp-fill" id="kpi-hp-bar" style="width: 0%"></div>
+                  <div class="progress-fill abs-fill" id="kpi-abs-bar" style="width: 0%"></div>
+                </div>
+                <div class="kpi-foot mono">
+                  <span>Absorb: <strong id="kpi-abs-text">+0.0</strong></span>
+                  <span class="muted">Max 20 + 16</span>
+                </div>
+              </article>
+
+              <!-- Hunger -->
+              <article class="kpi-card">
+                <div class="kpi-head">
+                  <span class="kpi-label">Saturation / Hunger</span>
+                  <span class="mono kpi-sub" id="kpi-hunger-text">0.0 / 20.0</span>
+                </div>
+                <div class="progress-track">
+                  <div class="progress-fill hunger-fill" id="kpi-hunger-bar" style="width: 0%"></div>
+                </div>
+                <div class="kpi-foot mono">
+                  <span id="kpi-hunger-status" class="muted">Sprint-ready &gt;= 7.0</span>
+                </div>
+              </article>
+
+              <!-- CPS & Natural Variance -->
+              <article class="kpi-card">
+                <div class="kpi-head">
+                  <span class="kpi-label">Click Rate (CPS)</span>
+                  <span class="badge badge-neutral" id="kpi-cps-var-badge">--</span>
+                </div>
+                <div class="kpi-big mono" id="kpi-cps-value">0.0</div>
+                <div class="kpi-foot mono">
+                  <span>Natural human variance</span>
+                  <span class="muted">Cap &le; 16</span>
+                </div>
+              </article>
+
+              <!-- Mean Angular Velocity -->
+              <article class="kpi-card">
+                <div class="kpi-head">
+                  <span class="kpi-label">Mean Angular Velocity</span>
+                  <span class="badge badge-cyan">MOTOR</span>
+                </div>
+                <div class="kpi-big mono" id="kpi-angvel-value">0.0 <span class="unit">°/s</span></div>
+                <div class="kpi-foot mono">
+                  <span class="muted">Smooth bell-curve trajectory</span>
+                </div>
+              </article>
+
+              <!-- Reaction Latency -->
+              <article class="kpi-card">
+                <div class="kpi-head">
+                  <span class="kpi-label">Reaction Latency</span>
+                  <span class="badge badge-neutral" id="kpi-reaction-badge">140–220 ms</span>
+                </div>
+                <div class="kpi-big mono" id="kpi-reaction-value">0 <span class="unit">ms</span></div>
+                <div class="latency-band" aria-hidden="true">
+                  <div class="latency-human-zone"></div>
+                  <div class="latency-marker" id="kpi-reaction-marker" style="left: 50%"></div>
+                </div>
+                <div class="kpi-foot mono">
+                  <span class="muted">Human band: 140–220 ms</span>
+                </div>
+              </article>
+
+              <!-- Hit Accuracy -->
+              <article class="kpi-card">
+                <div class="kpi-head">
+                  <span class="kpi-label">Hit Accuracy</span>
+                  <span class="badge badge-emerald">COMBAT</span>
+                </div>
+                <div class="kpi-big mono" id="kpi-accuracy-value">0.0<span class="unit">%</span></div>
+                <div class="kpi-foot mono">
+                  <span class="muted">Verified LOS &amp; FOV swings</span>
+                </div>
+              </article>
+
+              <!-- K/D & Win Rate -->
+              <article class="kpi-card">
+                <div class="kpi-head">
+                  <span class="kpi-label">K/D &amp; Win Rate</span>
+                  <span class="mono kpi-sub" id="kpi-wl-text">0W - 0L</span>
+                </div>
+                <div class="kpi-split">
+                  <div>
+                    <div class="kpi-big mono" id="kpi-kd-value">0.00</div>
+                    <div class="kpi-foot mono muted" id="kpi-kd-sub">0K / 0D</div>
+                  </div>
+                  <div class="kpi-divider"></div>
+                  <div>
+                    <div class="kpi-big mono" id="kpi-winrate-value">0.0<span class="unit">%</span></div>
+                    <div class="kpi-foot mono muted">Win Rate</div>
+                  </div>
+                </div>
+              </article>
+
+              <!-- Active ONNX Checkpoint -->
+              <article class="kpi-card">
+                <div class="kpi-head">
+                  <span class="kpi-label">Active .onnx Policy</span>
+                  <span class="badge badge-violet" id="kpi-ruleset-chip">--</span>
+                </div>
+                <div class="kpi-ckpt mono" id="kpi-onnx-version">none</div>
+                <div class="kpi-foot mono">
+                  <span class="truncate" id="kpi-onnx-path" title="">--</span>
+                </div>
+              </article>
+            </div>
+
+            <!-- Legitimacy Compliance Shield Banner -->
+            <section class="legitimacy-shield" id="legitimacy-shield" aria-label="Legitimacy Compliance Shield">
+              <div class="shield-left">
+                <div class="shield-icon" id="shield-icon" aria-hidden="true">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                    <path d="M9 12l2 2 4-4"></path>
+                  </svg>
+                </div>
+                <div>
+                  <div class="shield-title-row">
+                    <span class="shield-label">LEGITIMACY COMPLIANCE SHIELD</span>
+                    <span class="badge badge-emerald" id="shield-status-badge">COMPLIANT</span>
+                  </div>
+                  <div class="shield-desc mono">
+                    No packet spoofing · Human motor trajectories · Strict server-parity constraints
+                  </div>
+                </div>
+              </div>
+
+              <div class="shield-checks mono">
+                <div class="check-pill" id="chk-violations">
+                  <span class="muted">VIOLATIONS BLOCKED</span>
+                  <strong id="val-violations">0</strong>
+                </div>
+                <div class="check-pill" id="chk-fov">
+                  <span class="muted">FOV CHECK</span>
+                  <strong id="val-fov">--</strong>
+                </div>
+                <div class="check-pill" id="chk-los">
+                  <span class="muted">LOS VERIFIED</span>
+                  <strong id="val-los">--</strong>
+                </div>
+                <div class="check-pill" id="chk-reach">
+                  <span class="muted">REACH &le; 3.0m</span>
+                  <strong id="val-reach">0.00m</strong>
+                </div>
+              </div>
+            </section>
+
+            <!-- Charts Row -->
+            <div class="charts-grid">
+              <article class="panel chart-panel">
+                <div class="panel-header">
+                  <div>
+                    <h3>Live RL Episode Reward Curve</h3>
+                    <span class="panel-sub mono">Per-tick episode reward &amp; cumulative trend</span>
+                  </div>
+                  <div class="chart-readout mono">
+                    <span>Ep: <strong id="chart-ep-reward">0.00</strong></span>
+                    <span class="muted">|</span>
+                    <span>Cum: <strong id="chart-cum-reward">0.00</strong></span>
+                  </div>
+                </div>
+                <div class="canvas-wrap">
+                  <canvas id="canvas-reward"></canvas>
+                </div>
+              </article>
+
+              <article class="panel chart-panel">
+                <div class="panel-header">
+                  <div>
+                    <h3>Live HP &amp; CPS Telemetry</h3>
+                    <span class="panel-sub mono">Dual-axis combat cadence &amp; vitality</span>
+                  </div>
+                  <div class="chart-legend mono">
+                    <span class="legend-item"><i class="swatch swatch-emerald"></i>HP</span>
+                    <span class="legend-item"><i class="swatch swatch-amber"></i>HP+Abs</span>
+                    <span class="legend-item"><i class="swatch swatch-cyan"></i>CPS</span>
+                  </div>
+                </div>
+                <div class="canvas-wrap">
+                  <canvas id="canvas-hp-cps"></canvas>
+                </div>
+              </article>
+            </div>
+
+            <!-- Controls + Decision Rationale Split -->
+            <div class="controls-log-grid">
+              <!-- Quick Lifecycle Controls -->
+              <article class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h3>Quick Lifecycle &amp; Server Controls</h3>
+                    <span class="panel-sub">Direct command dispatch to selected bot</span>
+                  </div>
+                </div>
+
+                <div class="lifecycle-actions">
+                  <button type="button" class="btn btn-secondary" id="btn-cmd-spawn">Spawn Process</button>
+                  <button type="button" class="btn btn-emerald" id="btn-cmd-start">Start</button>
+                  <button type="button" class="btn btn-amber" id="btn-cmd-pause">Pause</button>
+                  <button type="button" class="btn btn-rose" id="btn-cmd-stop">Stop</button>
+                  <label class="inline-check" title="Override simulation mode when issuing Start command">
+                    <input type="checkbox" id="cmd-sim-mode" checked>
+                    <span>Sim Mode on Start</span>
+                  </label>
+                </div>
+
+                <div class="subforms-grid">
+                  <!-- Join Server Form -->
+                  <form id="form-join-server" class="subform">
+                    <h4>Join Server</h4>
+                    <div class="form-row-2">
+                      <label class="field">
+                        <span>Host</span>
+                        <input type="text" id="join-host" value="127.0.0.1" required>
+                      </label>
+                      <label class="field">
+                        <span>Port</span>
+                        <input type="number" id="join-port" value="25565" min="1" max="65535" required>
+                      </label>
+                    </div>
+                    <div class="form-row-3">
+                      <label class="field">
+                        <span>MC Version</span>
+                        <input type="text" id="join-mc-version" value="1.20.4" required>
+                      </label>
+                      <label class="field">
+                        <span>Auth Username</span>
+                        <input type="text" id="join-username" value="BotPlayer" required>
+                      </label>
+                      <label class="field">
+                        <span>Ruleset</span>
+                        <select id="join-ruleset">
+                          <option value="era1_8">1.8 (era1_8)</option>
+                          <option value="era1_9_plus">1.9+ (era1_9_plus)</option>
+                        </select>
+                      </label>
+                    </div>
+                    <button type="submit" class="btn btn-cyan btn-sm">Join Server</button>
+                  </form>
+
+                  <!-- Run Macro Form -->
+                  <form id="form-run-macro" class="subform">
+                    <h4>Run Lobby / Queue Macro</h4>
+                    <div class="form-row-2">
+                      <label class="field">
+                        <span>Macro Name</span>
+                        <input type="text" id="macro-name" value="duel_queue" required>
+                      </label>
+                      <label class="field">
+                        <span>Delay (ms)</span>
+                        <input type="number" id="macro-delay" value="500" min="50" max="10000" required>
+                      </label>
+                    </div>
+                    <label class="field">
+                      <span>Commands (comma or newline separated)</span>
+                      <input type="text" id="macro-commands" value="/duel, /play" placeholder="/duel, /play solo" required>
+                    </label>
+                    <div class="macro-presets">
+                      <button type="button" class="chip-btn" data-macro-preset="/duel">/duel</button>
+                      <button type="button" class="chip-btn" data-macro-preset="/play">/play</button>
+                      <button type="button" class="chip-btn" data-macro-preset="/hub">/hub</button>
+                      <button type="submit" class="btn btn-primary btn-sm">Run Macro</button>
+                    </div>
+                  </form>
+                </div>
+              </article>
+
+              <!-- Live Planner Decision Rationale Log -->
+              <article class="panel log-panel">
+                <div class="panel-header">
+                  <div>
+                    <h3>Live Planner Decision Rationale Log</h3>
+                    <span class="panel-sub mono">Tick · Tactic · Active Rules · Knowledge Docs · Rationale</span>
+                  </div>
+                  <div class="log-controls">
+                    <label class="inline-check">
+                      <input type="checkbox" id="log-autoscroll" checked>
+                      <span>Auto-scroll</span>
+                    </label>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btn-clear-log">Clear</button>
+                  </div>
+                </div>
+                <div class="decision-log mono" id="decision-log" role="log" aria-live="polite">
+                  <div class="empty-inline">Waiting for telemetry frames...</div>
+                </div>
+              </article>
+            </div>
+
+            <!-- AI Chat Command & Fast Language Model Panel -->
+            <article class="panel" style="margin-top: 14px;">
+              <div class="panel-header">
+                <div>
+                  <h3>AI Chat Command &amp; Fast Language Brain</h3>
+                  <span class="panel-sub">Type natural language in Minecraft chat or here (Hydrogen / Flash-Lite low-thinking + &lt;1ms local NLU)</span>
+                </div>
+                <span class="badge badge-cyan mono" id="chat-brain-backend">local-fast</span>
+              </div>
+
+              <div class="subforms-grid">
+                <form id="form-chat-command" class="subform">
+                  <h4>Chat Instruction</h4>
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>Sender Name</span>
+                      <input type="text" id="chat-sender" value="LeapSec" required>
+                    </label>
+                    <label class="field">
+                      <span>Command / Question</span>
+                      <input type="text" id="chat-message" placeholder="e.g. follow me, fight me, goto 10 -60 20, stop" required>
+                    </label>
+                  </div>
+                  <div class="macro-presets" style="margin-top: 6px;">
+                    <button type="button" class="chip-btn" data-chat-preset="follow me">follow me</button>
+                    <button type="button" class="chip-btn" data-chat-preset="stop">stop</button>
+                    <button type="button" class="chip-btn" data-chat-preset="fight me">fight me</button>
+                    <button type="button" class="chip-btn" data-chat-preset="orbit me">orbit me</button>
+                    <button type="button" class="chip-btn" data-chat-preset="jump 3">jump 3</button>
+                    <button type="submit" class="btn btn-primary btn-sm">Send Instruction</button>
+                  </div>
+                  <div class="decision-log mono" id="chat-reply-log" style="max-height: 150px; margin-top: 10px;">
+                    <div class="empty-inline">Send a command in Minecraft chat or above to see live replies...</div>
+                  </div>
+                </form>
+
+                <form id="form-llm-config" class="subform">
+                  <h4>Fast Language AI Backend</h4>
+                  <div class="form-row-3">
+                    <label class="field">
+                      <span>Provider</span>
+                      <select id="llm-provider">
+                        <option value="auto">Auto (API if key/token, else local-fast)</option>
+                        <option value="gemini">Gemini Interactions API (Key / OAuth)</option>
+                        <option value="gemini-cli">Gemini API CLI (Keychain / OAuth)</option>
+                        <option value="ollama">Ollama Local</option>
+                        <option value="openai">OpenAI Compatible</option>
+                        <option value="local">Local-Fast (&lt;1ms NLU + RAG)</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>Model</span>
+                      <input type="text" id="llm-model" value="gemini-4-hydrogen">
+                    </label>
+                    <label class="field">
+                      <span>Thinking Level</span>
+                      <select id="llm-thinking-level">
+                        <option value="medium" selected>Medium (Balanced &amp; Smart)</option>
+                        <option value="low">Low (Lowest Latency)</option>
+                        <option value="high">High (Deep Reasoning)</option>
+                        <option value="xhigh">XHigh (Maximum Reasoning)</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>API Key or OAuth Bearer Token (optional)</span>
+                      <input type="password" id="llm-api-key" placeholder="GEMINI_API_KEY or OAuth Bearer token (ya29...)">
+                    </label>
+                    <label class="field">
+                      <span>API URL (optional / Ollama)</span>
+                      <input type="text" id="llm-api-url" placeholder="http://127.0.0.1:11434">
+                    </label>
+                  </div>
+                  <button type="submit" class="btn btn-cyan btn-sm">Apply Gemini 4 / LLM Config</button>
+                </form>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- TAB 2: Knowledge & Strategy Ingestion -->
+        <section class="tab-panel" id="tab-knowledge" role="tabpanel">
+          <div class="knowledge-grid">
+            <!-- Ingestion Form -->
+            <article class="panel">
+              <div class="panel-header">
+                <div>
+                  <h3>Ingest PvP Strategy &amp; Knowledge Guide</h3>
+                  <span class="panel-sub">Upload .md / .txt or paste notes to chunk, embed (64-dim), and push live</span>
+                </div>
+              </div>
+
+              <form id="form-ingest-knowledge" class="stack-form">
+                <div class="file-drop-row">
+                  <label class="file-picker-btn">
+                    <input type="file" id="kb-file-input" accept=".md,.txt">
+                    <span>Choose .md / .txt File</span>
+                  </label>
+                  <span class="mono muted" id="kb-file-name">No file selected</span>
+                </div>
+
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>Document Title</span>
+                    <input type="text" id="kb-title" placeholder="e.g. 1.8 Rod-Combo &amp; W-Tap Spacing" required>
+                  </label>
+                  <label class="field">
+                    <span>Tags (comma-separated)</span>
+                    <input type="text" id="kb-tags" placeholder="era1_8, rod, spacing, duel">
+                  </label>
+                </div>
+
+                <label class="field">
+                  <span>Strategy Content (Markdown / Plaintext)</span>
+                  <textarea id="kb-content" rows="12" class="mono" placeholder="# Rod Combo Spacing&#10;Maintain 3.2-4.0 blocks before casting fishing rod..." required></textarea>
+                </label>
+
+                <div class="action-row">
+                  <button type="button" class="btn btn-primary" id="btn-kb-ingest-selected">
+                    Ingest &amp; Push to Selected Bot
+                  </button>
+                  <button type="button" class="btn btn-cyan" id="btn-kb-ingest-all">
+                    Ingest &amp; Push to All Connected Bots
+                  </button>
+                </div>
+              </form>
+            </article>
+
+            <!-- Stored Knowledge Library Table -->
+            <article class="panel">
+              <div class="panel-header">
+                <div>
+                  <h3>Stored Knowledge Library</h3>
+                  <span class="panel-sub">Indexed strategy documents ready for zero-restart injection</span>
+                </div>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-knowledge">Refresh</button>
+              </div>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Document</th>
+                      <th>Chunks</th>
+                      <th>Tags</th>
+                      <th>Preview</th>
+                      <th class="text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="kb-table-body">
+                    <tr>
+                      <td colspan="5" class="empty-cell">Loading knowledge documents...</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- TAB 3: Live Tactical Overrides -->
+        <section class="tab-panel" id="tab-rules" role="tabpanel">
+          <div class="no-bot-overlay hidden" id="rules-no-bot">
+            <div class="empty-card">
+              <h3>No Bot Selected</h3>
+              <p>Select a bot from the fleet sidebar to inspect and hot-push its <code>TacticalRuleSet</code>.</p>
+            </div>
+          </div>
+
+          <form id="form-tactical-rules" class="rules-layout">
+            <div class="panel rules-topbar">
+              <div class="rules-id-group">
+                <label class="field">
+                  <span>Ruleset ID</span>
+                  <input type="text" id="rule-ruleset-id" class="mono" value="default_tactical" required>
+                </label>
+                <label class="field grow">
+                  <span>Operator Notes</span>
+                  <input type="text" id="rule-notes" placeholder="Optional notes on this live override...">
+                </label>
+              </div>
+              <div class="rules-cta">
+                <button type="button" class="btn btn-secondary" id="btn-reload-rules">Reload from Bot</button>
+                <button type="submit" class="btn btn-emerald">Push Live Override (No Restart)</button>
+              </div>
+            </div>
+
+            <div class="rules-grid">
+              <!-- Spacing Thresholds -->
+              <article class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h3>Spacing Thresholds</h3>
+                    <span class="panel-sub">Engage, disengage &amp; projectile ranges (blocks)</span>
+                  </div>
+                </div>
+                <div class="form-grid-2">
+                  <label class="field">
+                    <span>Optimal Engage (blocks)</span>
+                    <input type="number" step="0.1" min="0.5" max="12" id="rule-optimal-engage" value="2.8" required>
+                  </label>
+                  <label class="field">
+                    <span>Disengage (blocks)</span>
+                    <input type="number" step="0.1" min="1" max="20" id="rule-disengage" value="5.5" required>
+                  </label>
+                  <label class="field">
+                    <span>Strafe Switch Distance</span>
+                    <input type="number" step="0.1" min="0.5" max="12" id="rule-strafe-switch" value="3.2" required>
+                  </label>
+                  <label class="field">
+                    <span>Projectile Min (blocks)</span>
+                    <input type="number" step="0.1" min="1" max="30" id="rule-projectile-min" value="4.5" required>
+                  </label>
+                  <label class="field">
+                    <span>Crystal Safe Radius (blocks)</span>
+                    <input type="number" step="0.1" min="1" max="15" id="rule-crystal-safe" value="4.0" required>
+                  </label>
+                </div>
+              </article>
+
+              <!-- Healing Triggers -->
+              <article class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h3>Healing &amp; Escape Triggers</h3>
+                    <span class="panel-sub">HP thresholds (0.0 – 20.0) for reactive consumables</span>
+                  </div>
+                </div>
+                <div class="form-grid-2">
+                  <label class="field">
+                    <span>Gapple HP Threshold</span>
+                    <input type="number" step="0.5" min="0" max="20" id="rule-gapple-hp" value="12.0" required>
+                  </label>
+                  <label class="field">
+                    <span>Splash Potion HP Threshold</span>
+                    <input type="number" step="0.5" min="0" max="20" id="rule-potion-hp" value="10.0" required>
+                  </label>
+                  <label class="field">
+                    <span>Retreat HP Threshold</span>
+                    <input type="number" step="0.5" min="0" max="20" id="rule-retreat-hp" value="7.5" required>
+                  </label>
+                  <label class="field">
+                    <span>Pearl Escape HP Threshold</span>
+                    <input type="number" step="0.5" min="0" max="20" id="rule-pearl-hp" value="5.0" required>
+                  </label>
+                </div>
+              </article>
+
+              <!-- Combat Toggles -->
+              <article class="panel full-span">
+                <div class="panel-header">
+                  <div>
+                    <h3>Combat &amp; Movement Toggles</h3>
+                    <span class="panel-sub">Real-time skill enablement flags</span>
+                  </div>
+                </div>
+                <div class="toggles-grid">
+                  <label class="toggle-card">
+                    <input type="checkbox" id="toggle-w-tap">
+                    <span>W-Tap</span>
+                  </label>
+                  <label class="toggle-card">
+                    <input type="checkbox" id="toggle-s-tap">
+                    <span>S-Tap</span>
+                  </label>
+                  <label class="toggle-card">
+                    <input type="checkbox" id="toggle-jump-reset">
+                    <span>Jump-Reset</span>
+                  </label>
+                  <label class="toggle-card">
+                    <input type="checkbox" id="toggle-sprint-crits">
+                    <span>Sprint-Crits</span>
+                  </label>
+                  <label class="toggle-card">
+                    <input type="checkbox" id="toggle-shield-axe">
+                    <span>Shield Axe Swap</span>
+                  </label>
+                  <label class="toggle-card">
+                    <input type="checkbox" id="toggle-rod-combo">
+                    <span>Rod Combo</span>
+                  </label>
+                  <label class="toggle-card">
+                    <input type="checkbox" id="toggle-mlg-water">
+                    <span>MLG Water</span>
+                  </label>
+                  <label class="toggle-card">
+                    <input type="checkbox" id="toggle-speed-bridge">
+                    <span>Speed Bridge</span>
+                  </label>
+                  <label class="toggle-card">
+                    <input type="checkbox" id="toggle-crystal-safety">
+                    <span>Crystal Safety</span>
+                  </label>
+                </div>
+              </article>
+
+              <!-- Hotbar Priorities Editor (Slots 1..9) -->
+              <article class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h3>Hotbar Priorities (Slots 1–9)</h3>
+                    <span class="panel-sub">Item kind &amp; selection priority per hotbar slot</span>
+                  </div>
+                  <div class="btn-group">
+                    <button type="button" class="btn btn-ghost btn-xs" id="btn-init-hotbar">Preset 1–9</button>
+                    <button type="button" class="btn btn-secondary btn-xs" id="btn-add-hotbar">+ Add Slot</button>
+                  </div>
+                </div>
+
+                <datalist id="hotbar-item-suggestions">
+                  <option value="sword"></option>
+                  <option value="axe"></option>
+                  <option value="fishing_rod"></option>
+                  <option value="golden_apple"></option>
+                  <option value="splash_potion"></option>
+                  <option value="ender_pearl"></option>
+                  <option value="blocks"></option>
+                  <option value="water_bucket"></option>
+                  <option value="end_crystal"></option>
+                  <option value="bow"></option>
+                </datalist>
+
+                <div class="table-wrap">
+                  <table class="data-table compact-table">
+                    <thead>
+                      <tr>
+                        <th>Slot (1–9)</th>
+                        <th>Item Kind</th>
+                        <th>Priority</th>
+                        <th class="text-right">Remove</th>
+                      </tr>
+                    </thead>
+                    <tbody id="hotbar-rows"></tbody>
+                  </table>
+                </div>
+              </article>
+
+              <!-- Opponent-Specific Rules Editor -->
+              <article class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h3>Opponent-Specific Rules</h3>
+                    <span class="panel-sub">Match tags &amp; aggression bias overrides</span>
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-xs" id="btn-add-opponent-rule">+ Add Rule</button>
+                </div>
+
+                <div class="table-wrap">
+                  <table class="data-table compact-table">
+                    <thead>
+                      <tr>
+                        <th>Rule ID</th>
+                        <th>Match Tag</th>
+                        <th>Preferred Tactic</th>
+                        <th>Aggression Bias</th>
+                        <th>Notes</th>
+                        <th class="text-right">Remove</th>
+                      </tr>
+                    </thead>
+                    <tbody id="opponent-rows"></tbody>
+                  </table>
+                </div>
+              </article>
+            </div>
+          </form>
+        </section>
+
+        <!-- TAB 4: RL Training & Checkpoints -->
+        <section class="tab-panel" id="tab-training" role="tabpanel">
+          <div class="no-bot-overlay hidden" id="training-no-bot">
+            <div class="empty-card">
+              <h3>No Bot Selected</h3>
+              <p>Select a bot from the fleet sidebar to trigger online PPO/GRPO fine-tuning and manage <code>.onnx</code> checkpoints.</p>
+            </div>
+          </div>
+
+          <div id="training-content" class="training-layout">
+            <div class="training-top-grid">
+              <!-- On-Demand RL Training Trigger Form -->
+              <article class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h3>On-Demand Online RL Fine-Tuning</h3>
+                    <span class="panel-sub">PPO / GRPO policy update with KL-anchor &amp; EWC regularization</span>
+                  </div>
+                </div>
+
+                <form id="form-trigger-training" class="stack-form">
+                  <div class="form-row-3">
+                    <label class="field">
+                      <span>Algorithm</span>
+                      <select id="train-algorithm">
+                        <option value="ppo">PPO</option>
+                        <option value="grpo">GRPO</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>Epochs</span>
+                      <input type="number" id="train-epochs" value="4" min="1" max="200" required>
+                    </label>
+                    <label class="field">
+                      <span>Batch Size</span>
+                      <input type="number" id="train-batch-size" value="32" min="4" max="2048" required>
+                    </label>
+                  </div>
+
+                  <div class="form-row-3">
+                    <label class="field">
+                      <span>KL Beta (&beta;)</span>
+                      <input type="number" step="0.005" min="0" max="5" id="train-kl-beta" value="0.05" required>
+                    </label>
+                    <label class="field">
+                      <span>EWC Lambda (&lambda;)</span>
+                      <input type="number" step="0.05" min="0" max="10" id="train-ewc-lambda" value="0.4" required>
+                    </label>
+                    <label class="field">
+                      <span>Learning Rate</span>
+                      <input type="number" step="0.00005" min="0.000001" max="0.1" id="train-lr" value="0.0003" required>
+                    </label>
+                  </div>
+
+                  <div class="form-row-2 align-end">
+                    <label class="field">
+                      <span>Checkpoint Tag (optional)</span>
+                      <input type="text" id="train-tag" placeholder="e.g. duel_v2_rod">
+                    </label>
+                    <label class="toggle-card inline-toggle">
+                      <input type="checkbox" id="train-auto-promote" checked>
+                      <span>Auto-Promote on Completion</span>
+                    </label>
+                  </div>
+
+                  <button type="submit" class="btn btn-primary">Trigger Online RL Training</button>
+                </form>
+              </article>
+
+              <!-- Live Training Progress & Metrics Readout -->
+              <article class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h3>Live Training Progress</h3>
+                    <span class="panel-sub mono" id="train-job-meta">No active training job</span>
+                  </div>
+                  <span class="badge badge-neutral" id="train-status-badge">IDLE</span>
+                </div>
+
+                <div class="train-progress-block">
+                  <div class="train-progress-head mono">
+                    <span id="train-epoch-label">Epoch 0 / 0</span>
+                    <span id="train-pct-label">0%</span>
+                  </div>
+                  <div class="progress-track">
+                    <div class="progress-fill cyan-fill" id="train-progress-bar" style="width: 0%"></div>
+                  </div>
+                </div>
+
+                <div class="train-metrics-grid mono">
+                  <div class="metric-tile">
+                    <span class="muted">POLICY LOSS</span>
+                    <strong id="tm-policy-loss">--</strong>
+                  </div>
+                  <div class="metric-tile">
+                    <span class="muted">VALUE LOSS</span>
+                    <strong id="tm-value-loss">--</strong>
+                  </div>
+                  <div class="metric-tile">
+                    <span class="muted">KL DIVERGENCE</span>
+                    <strong id="tm-kl-div">--</strong>
+                  </div>
+                  <div class="metric-tile">
+                    <span class="muted">EWC PENALTY</span>
+                    <strong id="tm-ewc-pen">--</strong>
+                  </div>
+                  <div class="metric-tile full-metric">
+                    <span class="muted">MEAN EPISODE REWARD</span>
+                    <strong id="tm-mean-reward">--</strong>
+                  </div>
+                </div>
+
+                <div class="train-alert hidden" id="train-error-box"></div>
+              </article>
+            </div>
+
+            <!-- ONNX Checkpoint Table -->
+            <article class="panel">
+              <div class="panel-header">
+                <div>
+                  <h3>.onnx Policy Checkpoints</h3>
+                  <span class="panel-sub">Zero-disconnect live model hot-swap &amp; instant rollback</span>
+                </div>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-checkpoints">Refresh Checkpoints</button>
+              </div>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Version</th>
+                      <th>Algorithm</th>
+                      <th>Mean Reward</th>
+                      <th>KL Div</th>
+                      <th>EWC Penalty</th>
+                      <th>Size</th>
+                      <th>SHA-256</th>
+                      <th class="text-right">Hot-Swap Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="checkpoints-table-body">
+                    <tr>
+                      <td colspan="8" class="empty-cell">No checkpoints loaded.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- TAB 5: Mind & Character -->
+        <section class="tab-panel" id="tab-mind" role="tabpanel">
+          <div class="no-bot-overlay hidden" id="mind-no-bot">
+            <div class="empty-card">
+              <h3>No Bot Selected</h3>
+              <p>Select a bot from the fleet sidebar to inspect and customize its persistent persona, episodic memory, and player reputation graph.</p>
+            </div>
+          </div>
+
+          <div id="mind-content" class="mind-layout">
+            <div class="mind-top-grid">
+              <!-- Persona & Traits Editor -->
+              <article class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h3>Persona &amp; Behavioral Traits</h3>
+                    <span class="panel-sub">Identity, commander allegiance, speech style &amp; live personality weights</span>
+                  </div>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-mind">Refresh</button>
+                </div>
+
+                <form id="form-mind-persona" class="stack-form">
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>Codename</span>
+                      <input type="text" id="mind-codename" placeholder="Vanguard" required>
+                    </label>
+                    <label class="field">
+                      <span>Role</span>
+                      <input type="text" id="mind-role" placeholder="Shielded Vanguard &amp; Leader Guard" required>
+                    </label>
+                  </div>
+
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>Commander</span>
+                      <input type="text" id="mind-commander" value="LeapSec" required>
+                    </label>
+                    <label class="field">
+                      <span>Speech Style</span>
+                      <input type="text" id="mind-speech-style" placeholder="tactical, loyal, concise" required>
+                    </label>
+                  </div>
+
+                  <label class="field">
+                    <span>Character Bio</span>
+                    <textarea id="mind-bio" rows="3" placeholder="Disciplined Minecraft soldier protecting commander LeapSec..."></textarea>
+                  </label>
+
+                  <div class="traits-grid">
+                    <div class="trait-slider-row">
+                      <div class="trait-slider-head">
+                        <span>Aggression</span>
+                        <strong class="mono" id="mind-trait-aggression-val">0.55</strong>
+                      </div>
+                      <input type="range" id="mind-trait-aggression" min="0" max="1" step="0.01" value="0.55">
+                    </div>
+
+                    <div class="trait-slider-row">
+                      <div class="trait-slider-head">
+                        <span>Caution</span>
+                        <strong class="mono" id="mind-trait-caution-val">0.65</strong>
+                      </div>
+                      <input type="range" id="mind-trait-caution" min="0" max="1" step="0.01" value="0.65">
+                    </div>
+
+                    <div class="trait-slider-row">
+                      <div class="trait-slider-head">
+                        <span>Loyalty</span>
+                        <strong class="mono" id="mind-trait-loyalty-val">0.95</strong>
+                      </div>
+                      <input type="range" id="mind-trait-loyalty" min="0" max="1" step="0.01" value="0.95">
+                    </div>
+
+                    <div class="trait-slider-row">
+                      <div class="trait-slider-head">
+                        <span>Chattiness</span>
+                        <strong class="mono" id="mind-trait-chattiness-val">0.70</strong>
+                      </div>
+                      <input type="range" id="mind-trait-chattiness" min="0" max="1" step="0.01" value="0.70">
+                    </div>
+                  </div>
+
+                  <div class="action-row">
+                    <button type="submit" class="btn btn-emerald" id="btn-save-mind">Save &amp; Push Mind Live</button>
+                  </div>
+                </form>
+              </article>
+
+              <!-- Episodic Memory Panel -->
+              <article class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h3>Episodic Memory</h3>
+                    <span class="panel-sub">Remembered facts, personal waypoints, recent orders &amp; chat history</span>
+                  </div>
+                </div>
+
+                <div class="stack-form">
+                  <form id="form-mind-fact" class="mind-fact-form">
+                    <input type="text" id="mind-new-fact" placeholder="Teach a persistent fact (e.g. Base chest is at 120 64 -45)" required>
+                    <button type="submit" class="btn btn-cyan btn-sm">+ Remember Fact</button>
+                  </form>
+
+                  <div class="mind-memory-section">
+                    <div class="mind-section-label">Remembered Facts</div>
+                    <div class="memory-chips" id="mind-facts-list">
+                      <div class="empty-inline">No remembered facts yet.</div>
+                    </div>
+                  </div>
+
+                  <div class="mind-memory-section">
+                    <div class="mind-section-label">Personal Waypoints</div>
+                    <div class="waypoint-list mono" id="mind-waypoints-list">
+                      <div class="empty-inline">No personal waypoints saved.</div>
+                    </div>
+                  </div>
+
+                  <div class="mind-memory-section">
+                    <div class="mind-section-label">Recent Orders &amp; Conversation History</div>
+                    <div class="decision-log mind-convo-log mono" id="mind-convo-log">
+                      <div class="empty-inline">No recorded orders or conversations yet.</div>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            </div>
+
+            <!-- Player Reputation & Grudge Table -->
+            <article class="panel">
+              <div class="panel-header">
+                <div>
+                  <h3>Player Reputation &amp; Grudge Graph</h3>
+                  <span class="panel-sub">Persistent trust scores, commander allegiance, hostility counters &amp; combat record</span>
+                </div>
+              </div>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Player</th>
+                      <th>Role / Badge</th>
+                      <th>Trust Score</th>
+                      <th>Attacked Us</th>
+                      <th>Attacked Leader</th>
+                      <th>Geared Us</th>
+                      <th>W / L</th>
+                      <th>Notes</th>
+                    </tr>
+                  </thead>
+                  <tbody id="mind-reputations-body">
+                    <tr>
+                      <td colspan="8" class="empty-cell">No player reputation entries yet.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </article>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- New Bot Profile Modal -->
+  <div class="modal-backdrop hidden" id="modal-new-bot" role="dialog" aria-modal="true" aria-labelledby="modal-new-bot-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-new-bot-title">Create New Bot Profile</h3>
+          <p class="panel-sub">Registers a bot profile in bot-manager</p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs" id="btn-close-new-bot" aria-label="Close modal">✕</button>
+      </div>
+
+      <form id="form-new-bot" class="stack-form">
+        <div class="form-row-2">
+          <label class="field">
+            <span>Profile Name</span>
+            <input type="text" id="nb-name" placeholder="Sentinel-Alpha" required>
+          </label>
+          <label class="field">
+            <span>Auth Username</span>
+            <input type="text" id="nb-username" placeholder="SentinelAlpha" required>
+          </label>
+        </div>
+
+        <div class="form-row-3">
+          <label class="field">
+            <span>Server Host</span>
+            <input type="text" id="nb-host" value="127.0.0.1" required>
+          </label>
+          <label class="field">
+            <span>Server Port</span>
+            <input type="number" id="nb-port" value="25565" min="1" max="65535" required>
+          </label>
+          <label class="field">
+            <span>MC Version</span>
+            <input type="text" id="nb-mc-version" value="1.20.4" required>
+          </label>
+        </div>
+
+        <div class="form-row-2">
+          <label class="field">
+            <span>Combat Ruleset</span>
+            <select id="nb-ruleset">
+              <option value="era1_8">1.8 PvP (era1_8)</option>
+              <option value="era1_9_plus">1.9+ PvP (era1_9_plus)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Pinned Checkpoint (optional)</span>
+            <input type="text" id="nb-pinned-ckpt" placeholder="Leave blank for latest">
+          </label>
+        </div>
+
+        <label class="field">
+          <span>Lobby Macros (comma-separated)</span>
+          <input type="text" id="nb-macros" placeholder="/duel, /play solo">
+        </label>
+
+        <div class="form-row-2">
+          <label class="toggle-card">
+            <input type="checkbox" id="nb-sim-mode" checked>
+            <span>Simulation Mode</span>
+          </label>
+          <label class="toggle-card">
+            <input type="checkbox" id="nb-auto-reconnect" checked>
+            <span>Auto Reconnect</span>
+          </label>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-new-bot">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create Bot Profile</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Notification Container -->
+  <div class="toast-container" id="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

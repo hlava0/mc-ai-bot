@@ -1,0 +1,290 @@
+syntax = "proto3";
+
+package mcbot.protocol.v1;
+
+// Canonical Protobuf v3 mirror of mc-bot-protocol v1.0.0.
+// Used alongside JSON-over-WebSocket bindings in ./shared/protocol/.
+
+enum CombatRuleset {
+  COMBAT_RULESET_UNSPECIFIED = 0;
+  COMBAT_RULESET_ERA_1_8 = 1;
+  COMBAT_RULESET_ERA_1_9_PLUS = 2;
+}
+
+enum BotLifecycleState {
+  BOT_LIFECYCLE_STATE_UNSPECIFIED = 0;
+  BOT_LIFECYCLE_STATE_STARTING = 1;
+  BOT_LIFECYCLE_STATE_IDLE = 2;
+  BOT_LIFECYCLE_STATE_CONNECTING = 3;
+  BOT_LIFECYCLE_STATE_IN_LOBBY = 4;
+  BOT_LIFECYCLE_STATE_IN_QUEUE = 5;
+  BOT_LIFECYCLE_STATE_PLAYING = 6;
+  BOT_LIFECYCLE_STATE_PAUSED = 7;
+  BOT_LIFECYCLE_STATE_STOPPING = 8;
+  BOT_LIFECYCLE_STATE_ERROR = 9;
+}
+
+enum RlAlgorithm {
+  RL_ALGORITHM_UNSPECIFIED = 0;
+  RL_ALGORITHM_PPO = 1;
+  RL_ALGORITHM_GRPO = 2;
+}
+
+message ProtocolEnvelope {
+  string protocol_version = 1;
+  string message_id = 2;
+  string bot_id = 3;
+  uint64 timestamp_ms = 4;
+
+  oneof payload {
+    BotHello hello = 10;
+    Ping ping = 11;
+    Pong pong = 12;
+    LifecycleCommand lifecycle_command = 13;
+    BotStateEvent state_changed = 14;
+    CommandAck command_ack = 15;
+    TelemetryFrame telemetry = 16;
+    TrainingTrigger trigger_training = 17;
+    TrainingProgress training_progress = 18;
+    CheckpointPromotion promote_checkpoint = 19;
+    CheckpointSwapped checkpoint_swapped = 20;
+    KnowledgeInjection inject_knowledge = 21;
+    TacticalRuleSet inject_tactical_rules = 22;
+  }
+}
+
+message Ping { uint64 nonce = 1; }
+message Pong { uint64 nonce = 1; }
+
+message LegitimacyAttestation {
+  bool packet_spoofing_disabled = 1;
+  float max_reach_blocks = 2;
+  float fov_degrees = 3;
+  bool line_of_sight_required = 4;
+  uint32 min_reaction_latency_ms = 5;
+  uint32 max_reaction_latency_ms = 6;
+  float max_cps_cap = 7;
+  bool human_motor_trajectory_enforced = 8;
+}
+
+message BotHello {
+  string profile_name = 1;
+  string engine_version = 2;
+  string mc_version = 3;
+  CombatRuleset combat_ruleset = 4;
+  string active_checkpoint = 5;
+  bool simulation_mode = 6;
+  LegitimacyAttestation legitimacy = 7;
+}
+
+message LifecycleCommand {
+  oneof action {
+    StartCommand start = 1;
+    PauseCommand pause = 2;
+    StopCommand stop = 3;
+    JoinServerCommand join_server = 4;
+    RunMacroCommand run_macro = 5;
+  }
+}
+
+message StartCommand {
+  string server_address = 1;
+  bool simulation_mode = 2;
+}
+
+message PauseCommand {
+  string reason = 1;
+}
+
+message StopCommand {
+  bool graceful = 1;
+}
+
+message JoinServerCommand {
+  string host = 1;
+  uint32 port = 2;
+  string mc_version = 3;
+  string auth_username = 4;
+  CombatRuleset ruleset = 5;
+}
+
+message RunMacroCommand {
+  string macro_name = 1;
+  repeated string commands = 2;
+  uint64 delay_ms = 3;
+}
+
+message BotStateEvent {
+  BotLifecycleState state = 1;
+  string reason = 2;
+  string server_address = 3;
+}
+
+message CommandAck {
+  string command_id = 1;
+  bool ok = 2;
+  string message = 3;
+}
+
+message LegitimacyReport {
+  bool compliant = 1;
+  uint64 violations_blocked = 2;
+  float last_reach_blocks = 3;
+  bool last_target_in_fov = 4;
+  bool last_target_has_los = 5;
+  float human_reaction_ms = 6;
+  bool cps_variance_ok = 7;
+}
+
+message TelemetryFrame {
+  uint64 tick = 1;
+  BotLifecycleState state = 2;
+  float hp = 3;
+  float absorption = 4;
+  uint32 hunger = 5;
+  float cps = 6;
+  float mean_angular_velocity_deg_s = 7;
+  float reaction_latency_ms = 8;
+  float hit_accuracy_pct = 9;
+  uint32 kills = 10;
+  uint32 deaths = 11;
+  float kd_ratio = 12;
+  uint32 wins = 13;
+  uint32 losses = 14;
+  float win_rate_pct = 15;
+  string active_onnx_version = 16;
+  string active_onnx_path = 17;
+  CombatRuleset combat_ruleset = 18;
+  string active_tactic = 19;
+  string decision_rationale = 20;
+  float episode_reward = 21;
+  float cumulative_reward = 22;
+  uint64 replay_buffer_size = 23;
+  repeated float position = 24;
+  float yaw_deg = 25;
+  float pitch_deg = 26;
+  optional float target_distance = 27;
+  repeated string active_rule_ids = 28;
+  repeated string active_knowledge_doc_ids = 29;
+  LegitimacyReport legitimacy = 30;
+}
+
+message TrainingTrigger {
+  string job_id = 1;
+  RlAlgorithm algorithm = 2;
+  uint32 epochs = 3;
+  uint64 batch_size = 4;
+  float kl_beta = 5;
+  float ewc_lambda = 6;
+  float learning_rate = 7;
+  string checkpoint_tag = 8;
+  bool auto_promote = 9;
+}
+
+message CheckpointInfo {
+  string version = 1;
+  string onnx_path = 2;
+  uint64 created_at_ms = 3;
+  RlAlgorithm algorithm = 4;
+  float mean_reward = 5;
+  float kl_divergence = 6;
+  float ewc_penalty = 7;
+  uint64 file_size_bytes = 8;
+  string sha256 = 9;
+}
+
+message TrainingProgress {
+  string job_id = 1;
+  RlAlgorithm algorithm = 2;
+  uint32 epoch = 3;
+  uint32 total_epochs = 4;
+  float policy_loss = 5;
+  float value_loss = 6;
+  float kl_divergence = 7;
+  float ewc_penalty = 8;
+  float mean_episode_reward = 9;
+  bool completed = 10;
+  CheckpointInfo produced_checkpoint = 11;
+  string error = 12;
+}
+
+message CheckpointPromotion {
+  string version = 1;
+  string onnx_path = 2;
+  bool rollback = 3;
+}
+
+message CheckpointSwapped {
+  string previous_version = 1;
+  string active_version = 2;
+  string onnx_path = 3;
+  uint64 swap_latency_us = 4;
+  bool zero_disconnect = 5;
+}
+
+message KnowledgeChunkPayload {
+  string chunk_id = 1;
+  string heading = 2;
+  string text = 3;
+  repeated float embedding = 4;
+  repeated string tags = 5;
+  float relevance_score = 6;
+}
+
+message KnowledgeInjection {
+  string doc_id = 1;
+  string title = 2;
+  repeated KnowledgeChunkPayload chunks = 3;
+  bool replace_existing = 4;
+}
+
+message HotbarSlotPriority {
+  string item_kind = 1;
+  uint32 slot = 2;
+  uint32 priority = 3;
+}
+
+message SpacingThresholds {
+  float optimal_engage_blocks = 1;
+  float disengage_blocks = 2;
+  float strafe_switch_distance = 3;
+  float projectile_min_blocks = 4;
+  float crystal_safe_radius_blocks = 5;
+}
+
+message HealingTriggers {
+  float gapple_hp_threshold = 1;
+  float splash_potion_hp_threshold = 2;
+  float retreat_hp_threshold = 3;
+  float pearl_escape_hp_threshold = 4;
+}
+
+message OpponentRule {
+  string rule_id = 1;
+  string match_tag = 2;
+  string preferred_tactic = 3;
+  float aggression_bias = 4;
+  string notes = 5;
+}
+
+message CombatToggles {
+  bool enable_w_tap = 1;
+  bool enable_s_tap = 2;
+  bool enable_jump_reset = 3;
+  bool enable_sprint_crits = 4;
+  bool enable_shield_axe_swap = 5;
+  bool enable_rod_combo = 6;
+  bool enable_mlg_water = 7;
+  bool enable_speed_bridge = 8;
+  bool enable_crystal_safety = 9;
+}
+
+message TacticalRuleSet {
+  string ruleset_id = 1;
+  repeated HotbarSlotPriority hotbar_priorities = 2;
+  SpacingThresholds spacing = 3;
+  HealingTriggers healing = 4;
+  repeated OpponentRule opponent_rules = 5;
+  CombatToggles combat_toggles = 6;
+  string notes = 7;
+}
