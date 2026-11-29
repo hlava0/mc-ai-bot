@@ -6,6 +6,9 @@
 
 use crate::motor::MotorIntent;
 use crate::perception::{look_angles, ItemKind, OwnPlayerState, Vec3, VisibleVoxelMap};
+use crate::world_sense::{
+    is_block_solid, surface_walkable_y, BlockKind, ChunkWorld, EnvironmentSense,
+};
 use mc_bot_protocol::BotLifecycleState;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
@@ -18,6 +21,10 @@ pub struct GridPos {
 }
 
 impl GridPos {
+    pub fn new(x: i32, y: i32, z: i32) -> Self {
+        Self { x, y, z }
+    }
+
     pub fn from_vec3(v: Vec3) -> Self {
         Self {
             x: v.x.floor() as i32,
@@ -389,6 +396,374 @@ impl ServerJoinSession {
             jump: need_jump,
             target_yaw_deg: Some(yaw),
             target_pitch_deg: Some(pitch),
+            ..Default::default()
+        }
+    }
+}
+
+/// Checks if `pos` is a safe walkable standing coordinate in loaded chunk terrain.
+pub fn is_chunk_walkable(chunks: &ChunkWorld, pos: GridPos) -> bool {
+    let cx = pos.x.div_euclid(16);
+    let cz = pos.z.div_euclid(16);
+    if !chunks.has_chunk(cx, cz) {
+        return false;
+    }
+    let below = chunks.get_block(pos.x, pos.y - 1, pos.z);
+    let feet = chunks.get_block(pos.x, pos.y, pos.z);
+    let head = chunks.get_block(pos.x, pos.y + 1, pos.z);
+    let valid_floor = is_block_solid(below) && below != BlockKind::Hazard;
+    let body_clear = !is_block_solid(feet)
+        && !is_block_solid(head)
+        && !matches!(feet, BlockKind::Lava | BlockKind::Fire | BlockKind::Hazard)
+        && !matches!(head, BlockKind::Lava | BlockKind::Fire | BlockKind::Hazard);
+    valid_floor && body_clear
+}
+
+fn octile_3d_heuristic(a: GridPos, b: GridPos) -> f32 {
+    let dx = (a.x - b.x).abs() as f32;
+    let dz = (a.z - b.z).abs() as f32;
+    let dy = (a.y - b.y).abs() as f32;
+    let diag = dx.min(dz);
+    let straight = (dx - dz).abs();
+    diag * 1.414 + straight + dy * 1.35
+}
+
+/// 3D A* pathfinder operating directly on loaded MC `ChunkWorld` voxels.
+/// Supports flat walks, 1-block hill climbs, 1..=3 block drops, corner-safe diagonals,
+/// 1-block parkour gap jumps, and returns best partial progress if `goal` exceeds `max_expansions`.
+pub fn astar_chunk_path(
+    chunks: &ChunkWorld,
+    start: GridPos,
+    goal: GridPos,
+    max_expansions: usize,
+) -> Vec<GridPos> {
+    let start_pos = if is_chunk_walkable(chunks, start) {
+        start
+    } else if let Some(y) = surface_walkable_y(chunks, start.x, start.y, start.z) {
+        GridPos::new(start.x, y, start.z)
+    } else {
+        start
+    };
+    let goal_pos = if is_chunk_walkable(chunks, goal) {
+        goal
+    } else if let Some(y) = surface_walkable_y(chunks, goal.x, goal.y, goal.z) {
+        GridPos::new(goal.x, y, goal.z)
+    } else {
+        goal
+    };
+
+    if start_pos == goal_pos {
+        return vec![goal_pos];
+    }
+
+    let mut open = BinaryHeap::new();
+    let mut came_from: HashMap<GridPos, GridPos> = HashMap::new();
+    let mut g_score: HashMap<GridPos, f32> = HashMap::new();
+    g_score.insert(start_pos, 0.0);
+    open.push(HeapNode {
+        pos: start_pos,
+        f_cost: (octile_3d_heuristic(start_pos, goal_pos) * 100.0) as i32,
+    });
+
+    let mut best_node = start_pos;
+    let mut best_h = octile_3d_heuristic(start_pos, goal_pos);
+    let mut expansions = 0usize;
+
+    while let Some(HeapNode { pos: cur, .. }) = open.pop() {
+        if cur == goal_pos {
+            best_node = cur;
+            break;
+        }
+        expansions += 1;
+        if expansions > max_expansions {
+            break;
+        }
+
+        let cur_h = octile_3d_heuristic(cur, goal_pos);
+        if cur_h < best_h {
+            best_h = cur_h;
+            best_node = cur;
+        }
+
+        let cur_g = *g_score.get(&cur).unwrap_or(&f32::MAX);
+        let can_jump_headroom = !chunks.is_solid(cur.x, cur.y + 2, cur.z);
+
+        // Cardinal moves (flat, 1-up climb, 1..=3 drop, 1-block gap jump)
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let nx = cur.x + dx;
+            let nz = cur.z + dz;
+            let mut moved = false;
+
+            // 1. Flat
+            let flat = GridPos::new(nx, cur.y, nz);
+            if is_chunk_walkable(chunks, flat) {
+                let ng = cur_g + 1.0;
+                if ng < *g_score.get(&flat).unwrap_or(&f32::MAX) {
+                    came_from.insert(flat, cur);
+                    g_score.insert(flat, ng);
+                    open.push(HeapNode {
+                        pos: flat,
+                        f_cost: ((ng + octile_3d_heuristic(flat, goal_pos)) * 100.0) as i32,
+                    });
+                }
+                moved = true;
+            }
+
+            // 2. Step up +1
+            if can_jump_headroom {
+                let up = GridPos::new(nx, cur.y + 1, nz);
+                if is_chunk_walkable(chunks, up) {
+                    let ng = cur_g + 1.45;
+                    if ng < *g_score.get(&up).unwrap_or(&f32::MAX) {
+                        came_from.insert(up, cur);
+                        g_score.insert(up, ng);
+                        open.push(HeapNode {
+                            pos: up,
+                            f_cost: ((ng + octile_3d_heuristic(up, goal_pos)) * 100.0) as i32,
+                        });
+                    }
+                    moved = true;
+                }
+            }
+
+            // 3. Drop down -1..=-3
+            if !moved {
+                let pass_col = !chunks.is_solid(nx, cur.y, nz)
+                    && !chunks.is_solid(nx, cur.y + 1, nz)
+                    && !matches!(
+                        chunks.get_block(nx, cur.y, nz),
+                        BlockKind::Lava | BlockKind::Fire | BlockKind::Hazard
+                    );
+                if pass_col {
+                    for dy in [-1, -2, -3] {
+                        let down = GridPos::new(nx, cur.y + dy, nz);
+                        if is_chunk_walkable(chunks, down) {
+                            let ng = cur_g + 1.0 + 0.25 * (-dy as f32);
+                            if ng < *g_score.get(&down).unwrap_or(&f32::MAX) {
+                                came_from.insert(down, cur);
+                                g_score.insert(down, ng);
+                                open.push(HeapNode {
+                                    pos: down,
+                                    f_cost: ((ng + octile_3d_heuristic(down, goal_pos)) * 100.0)
+                                        as i32,
+                                });
+                            }
+                            break;
+                        }
+                    }
+
+                    // 4. 1-block parkour gap jump across (nx, nz) onto (cur.x + 2*dx, cur.y, cur.z + 2*dz)
+                    let mid_below = chunks.get_block(nx, cur.y - 1, nz);
+                    if can_jump_headroom
+                        && !is_block_solid(mid_below)
+                        && !chunks.is_solid(nx, cur.y + 2, nz)
+                    {
+                        let jump_land = GridPos::new(cur.x + dx * 2, cur.y, cur.z + dz * 2);
+                        if is_chunk_walkable(chunks, jump_land)
+                            && !chunks.is_solid(jump_land.x, cur.y + 2, jump_land.z)
+                        {
+                            let ng = cur_g + 2.6;
+                            if ng < *g_score.get(&jump_land).unwrap_or(&f32::MAX) {
+                                came_from.insert(jump_land, cur);
+                                g_score.insert(jump_land, ng);
+                                open.push(HeapNode {
+                                    pos: jump_land,
+                                    f_cost: ((ng + octile_3d_heuristic(jump_land, goal_pos))
+                                        * 100.0) as i32,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Diagonals on same Y (strictly requiring both cardinal shoulders open)
+        for (dx, dz) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+            let diag = GridPos::new(cur.x + dx, cur.y, cur.z + dz);
+            if !is_chunk_walkable(chunks, diag) {
+                continue;
+            }
+            let s1_clear = !chunks.is_solid(cur.x + dx, cur.y, cur.z)
+                && !chunks.is_solid(cur.x + dx, cur.y + 1, cur.z);
+            let s2_clear = !chunks.is_solid(cur.x, cur.y, cur.z + dz)
+                && !chunks.is_solid(cur.x, cur.y + 1, cur.z + dz);
+            if !(s1_clear && s2_clear) {
+                continue;
+            }
+            let ng = cur_g + 1.414;
+            if ng < *g_score.get(&diag).unwrap_or(&f32::MAX) {
+                came_from.insert(diag, cur);
+                g_score.insert(diag, ng);
+                open.push(HeapNode {
+                    pos: diag,
+                    f_cost: ((ng + octile_3d_heuristic(diag, goal_pos)) * 100.0) as i32,
+                });
+            }
+        }
+    }
+
+    let mut path = Vec::new();
+    let mut cur = best_node;
+    while cur != start_pos {
+        path.push(cur);
+        match came_from.get(&cur) {
+            Some(&prev) => cur = prev,
+            None => break,
+        }
+    }
+    path.reverse();
+    path
+}
+
+/// Stateful per-bot chunk A* waypoint follower with jump lookahead and stuck recovery.
+#[derive(Debug, Clone, Default)]
+pub struct ChunkAStarNavigator {
+    pub waypoints: Vec<GridPos>,
+    pub waypoint_idx: usize,
+    pub last_goal: Option<GridPos>,
+    replan_cooldown: u8,
+    pub stuck_ticks: u16,
+    last_progress_pos: Option<Vec3>,
+}
+
+impl ChunkAStarNavigator {
+    pub fn reset(&mut self) {
+        self.waypoints.clear();
+        self.waypoint_idx = 0;
+        self.last_goal = None;
+        self.replan_cooldown = 0;
+        self.stuck_ticks = 0;
+        self.last_progress_pos = None;
+    }
+
+    pub fn step_toward(
+        &mut self,
+        player: &OwnPlayerState,
+        chunks: &ChunkWorld,
+        env: Option<&EnvironmentSense>,
+        target: Vec3,
+        sprint_ok: bool,
+    ) -> MotorIntent {
+        if self.replan_cooldown > 0 {
+            self.replan_cooldown -= 1;
+        }
+
+        if let Some(prev) = self.last_progress_pos {
+            let moved = ((player.position.x - prev.x).powi(2)
+                + (player.position.z - prev.z).powi(2))
+            .sqrt();
+            if moved > 0.16 {
+                self.stuck_ticks = 0;
+                self.last_progress_pos = Some(player.position);
+            } else {
+                self.stuck_ticks = self.stuck_ticks.saturating_add(1);
+            }
+        } else {
+            self.last_progress_pos = Some(player.position);
+        }
+
+        let start = GridPos::from_vec3(Vec3::new(
+            player.position.x,
+            player.position.y + 0.1,
+            player.position.z,
+        ));
+        let raw_goal = GridPos::from_vec3(Vec3::new(target.x, target.y + 0.1, target.z));
+
+        let goal_shifted = self.last_goal.map_or(true, |g| {
+            (g.x - raw_goal.x).abs() + (g.z - raw_goal.z).abs() >= 2
+                || (g.y - raw_goal.y).abs() >= 1
+        });
+        let need_replan = self.waypoints.is_empty()
+            || self.waypoint_idx >= self.waypoints.len()
+            || (goal_shifted && self.replan_cooldown == 0)
+            || (self.stuck_ticks >= 16 && self.replan_cooldown == 0);
+
+        if need_replan && chunks.has_chunk(start.x.div_euclid(16), start.z.div_euclid(16)) {
+            self.waypoints = astar_chunk_path(chunks, start, raw_goal, 550);
+            self.waypoint_idx = 0;
+            self.last_goal = Some(raw_goal);
+            self.replan_cooldown = 10;
+        }
+
+        while self.waypoint_idx < self.waypoints.len() {
+            let wp = self.waypoints[self.waypoint_idx];
+            let wp_c = wp.to_center_vec3();
+            let xz_dist = ((player.position.x - wp_c.x).powi(2)
+                + (player.position.z - wp_c.z).powi(2))
+            .sqrt();
+            if xz_dist < 0.72 && (player.position.y - wp.y as f32).abs() <= 1.25 {
+                self.waypoint_idx += 1;
+            } else {
+                break;
+            }
+        }
+
+        let (steer, step_up_jump, gap_jump) = if self.waypoint_idx < self.waypoints.len() {
+            let wp = self.waypoints[self.waypoint_idx];
+            let wp_c = wp.to_center_vec3();
+            let next_up = self
+                .waypoints
+                .get(self.waypoint_idx + 1)
+                .is_some_and(|nwp| {
+                    let nd = ((player.position.x - (nwp.x as f32 + 0.5)).powi(2)
+                        + (player.position.z - (nwp.z as f32 + 0.5)).powi(2))
+                    .sqrt();
+                    nwp.y > start.y && nd <= 1.75
+                });
+            let prev_pos = if self.waypoint_idx == 0 {
+                start
+            } else {
+                self.waypoints[self.waypoint_idx - 1]
+            };
+            let is_gap = (wp.x - prev_pos.x).abs() >= 2 || (wp.z - prev_pos.z).abs() >= 2;
+            (wp_c, wp.y > start.y || next_up, is_gap)
+        } else {
+            (target, target.y > player.position.y + 0.45, false)
+        };
+
+        let (yaw, _) = look_angles(
+            player.eye_position(),
+            Vec3::new(steer.x, steer.y + 1.45, steer.z),
+        );
+        let dx = steer.x - player.position.x;
+        let dz = steer.z - player.position.z;
+        let xz_len = (dx * dx + dz * dz).sqrt().max(1e-4);
+        let (ux, uz) = (dx / xz_len, dz / xz_len);
+
+        // Near-step solid probe along desired movement vector
+        let step_probe_x = (player.position.x + ux * 0.80).floor() as i32;
+        let step_probe_z = (player.position.z + uz * 0.80).floor() as i32;
+        let by = (player.position.y + 0.1).floor() as i32;
+        let near_step_jumpable = chunks.is_solid(step_probe_x, by, step_probe_z)
+            && !chunks.is_solid(step_probe_x, by + 1, step_probe_z)
+            && !chunks.is_solid(step_probe_x, by + 2, step_probe_z)
+            && !chunks.is_solid(start.x, by + 2, start.z);
+
+        let ledge_hint = env.is_some_and(|e| e.ledge_ahead_jumpable);
+        let in_water = env.is_some_and(|e| e.in_water);
+        let jump = (step_up_jump || gap_jump || near_step_jumpable || ledge_hint || in_water)
+            && (player.on_ground || in_water);
+
+        let stuck_recover = self.stuck_ticks >= 20;
+        let (strafe_a, strafe_d) = if stuck_recover {
+            if (self.stuck_ticks / 10) % 2 == 0 {
+                (true, false)
+            } else {
+                (false, true)
+            }
+        } else {
+            (false, false)
+        };
+
+        MotorIntent {
+            move_w: true,
+            move_a: strafe_a,
+            move_d: strafe_d,
+            jump: jump || (stuck_recover && player.on_ground),
+            sprint: sprint_ok && !stuck_recover,
+            target_yaw_deg: Some(yaw),
+            target_pitch_deg: Some(0.0),
             ..Default::default()
         }
     }

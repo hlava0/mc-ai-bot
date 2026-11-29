@@ -99,6 +99,7 @@ pub struct DualEraTacticalPolicy {
     rng: StdRng,
     strafe_dir_left: bool,
     strafe_flip_ticks: u32,
+    strafe_flip_interval: u32,
     w_tap_release_ticks: u8,
     axe_swap_cooldown: u8,
     mlg: MlgWaterController,
@@ -111,6 +112,7 @@ impl DualEraTacticalPolicy {
             rng: StdRng::seed_from_u64(seed),
             strafe_dir_left: true,
             strafe_flip_ticks: 0,
+            strafe_flip_interval: 28,
             w_tap_release_ticks: 0,
             axe_swap_cooldown: 0,
             mlg: MlgWaterController::default(),
@@ -312,8 +314,9 @@ impl DualEraTacticalPolicy {
         guard: &mut LegitimacyGuard,
     ) -> (MotorIntent, bool, String) {
         self.strafe_flip_ticks += 1;
-        if self.strafe_flip_ticks >= 22 {
+        if self.strafe_flip_ticks >= self.strafe_flip_interval {
             self.strafe_flip_ticks = 0;
+            self.strafe_flip_interval = self.rng.gen_range(18..=46);
             self.strafe_dir_left = !self.strafe_dir_left;
         }
         if self.w_tap_release_ticks > 0 {
@@ -368,8 +371,8 @@ impl DualEraTacticalPolicy {
                 let hit_ok = swing_ready && can_legit_melee(guard, target_cps);
                 intent.want_lmb = hit_ok;
                 if hit_ok && obs.primary_target.as_ref().map_or(false, |t| t.hurt_time_ticks == 0) {
-                    // Brief W release (~60-80ms = 3-4 ticks) after landing hit to reset sprint KB
-                    self.w_tap_release_ticks = 3;
+                    // Brief W release (~50-90ms = 2-4 ticks) after landing hit to reset sprint KB
+                    self.w_tap_release_ticks = self.rng.gen_range(2..=4);
                     sprint_reset_active = true;
                 }
                 intent.move_w = self.w_tap_release_ticks == 0;
@@ -413,9 +416,10 @@ impl DualEraTacticalPolicy {
                 intent.desired_slot = sword_slot;
                 intent.move_w = true;
                 intent.sprint = true;
-                // Legitimate timed jump on hurt tick to reduce horizontal knockback naturally
-                intent.jump = obs.player.on_ground && obs.player.hurt_time_ticks >= 6;
-                "jump-reset knockback reduction on hurt tick".into()
+                // Natural human timed jump on hurt reaction tick (~55% chance on hurt ticks 7..=8, never robotic 100%)
+                let hurt_window = obs.player.hurt_time_ticks == 7 || obs.player.hurt_time_ticks == 8;
+                intent.jump = obs.player.on_ground && hurt_window && self.rng.gen_bool(0.55);
+                "humanized jump-reset attempt on knockback tick".into()
             }
             TacticalAction::CooldownSyncHit => {
                 intent.desired_slot = sword_slot;

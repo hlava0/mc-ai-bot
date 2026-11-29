@@ -2,21 +2,30 @@
 //! background continual RL training with zero-disconnect `.onnx` hot-swap,
 //! and WebSocket IPC transport (`mc-bot-protocol`).
 
+use crate::combat_engine::{
+    CombatUtilityConfig, CombatUtilityEvaluator, EnvironmentState, PvpCombatExecutor,
+};
+use crate::crafting::{self, CraftStep, Ingredient};
 use crate::input::{HeadlessInputSink, InputBackend, OsInputAdapter};
 use crate::knowledge::KnowledgeConditioner;
 use crate::legitimacy::LegitimacyGuard;
-use crate::llm_brain::{BotDirective, BrainContextSnapshot, LlmBrain, LlmResult};
+use crate::llm_brain::{
+    BotDirective, BrainContextSnapshot, ContainerKind, ContainerOp, LlmBrain, LlmResult, SocialEmote,
+};
 use crate::mc_client::{
-    classify_mc_item, LootCategory, McClientHandle, McControlCommand, OpenContainerState,
+    armor_piece_info, classify_mc_item, food_nutrition_tier, is_elytra, is_placeable_block_item,
+    item_matches_query, mc_item_name, weapon_tier, LootCategory, McClientHandle, McControlCommand,
+    OpenContainerState,
 };
 use crate::mind::MindStore;
 use crate::motor::{HumanMotorController, MotorIntent};
 use crate::onnx_runtime::{LivePolicyHandle, OnnxError, OnnxPolicyModel, PolicyWeights};
-use crate::pathfinding::{ServerJoinSession, SpeedBridgeController};
+use crate::pathfinding::{ChunkAStarNavigator, ServerJoinSession, SpeedBridgeController};
 use crate::perception::{
-    look_angles, wrap_angle_deg, LegitObservation, OwnPlayerState, PerceptionPipeline, SceneEntity,
-    Vec3,
+    look_angles, wrap_angle_deg, EntityKind, LegitObservation, OwnPlayerState, PerceptionPipeline,
+    SceneEntity, Vec3, VisibleVoxelMap,
 };
+use crate::world_sense::{BlockKind, ChunkWorld, EnvironmentSense};
 use crate::replay::{compute_shaped_reward, PrioritizedReplayBuffer, Transition};
 use crate::rl_trainer::ContinualRlTrainer;
 use crate::simulator::{ArenaConfig, HeadlessArenaSim};
@@ -146,6 +155,82 @@ struct ShulkerGearTask {
     phase: ShulkerPhase,
 }
 
+#[derive(Debug, Clone)]
+enum InventoryTaskKind {
+    EquipArmor {
+        step: u8,
+        sub: u8,
+        held_slot: Option<u16>,
+        filter: Option<String>,
+        include_offhand: bool,
+        include_weapon: bool,
+    },
+    UnequipArmor {
+        step: u8,
+        filter: Option<String>,
+    },
+    Eat {
+        eating_ticks: u8,
+        prefer_gapple: bool,
+    },
+    Organize {
+        step: u8,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct InventoryTask {
+    kind: InventoryTaskKind,
+    wait_ticks: u8,
+    notes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+enum ContainerPhase {
+    PlaceWait(u8),
+    Approach,
+    Opening(u16),
+    Transfer {
+        container_id: i32,
+        container_slots: i16,
+        cursor: i16,
+        wait: u8,
+        moved: u16,
+    },
+    Closing(i32, u8),
+}
+
+#[derive(Debug, Clone)]
+struct ContainerTask {
+    op: ContainerOp,
+    item_query: Option<String>,
+    target_pos: [i32; 3],
+    phase: ContainerPhase,
+}
+
+#[derive(Debug, Clone)]
+enum CraftPhase {
+    NeedTablePlace(u8),
+    ApproachTable,
+    OpenTable(u16),
+    Execute {
+        step_idx: usize,
+        rep: i32,
+        cell_idx: usize,
+        sub: u8,
+        wait: u8,
+        held_src_slot: Option<i16>,
+    },
+    Closing(i32, u8),
+}
+
+#[derive(Debug, Clone)]
+struct CraftingTask {
+    steps: Vec<CraftStep>,
+    table_pos: Option<[i32; 3]>,
+    phase: CraftPhase,
+}
+
 enum BgTrainerEvent {
     Outbound(ProtocolPayload),
     PriorityUpdate {
@@ -178,12 +263,39 @@ pub struct BotEngineRunner {
     active_threat_tag: Option<String>,
     last_threat_callout_tick: u64,
     shulker_task: Option<ShulkerGearTask>,
+    inv_task: Option<InventoryTask>,
+    container_task: Option<ContainerTask>,
+    craft_task: Option<CraftingTask>,
     known_shulkers: Vec<[i32; 3]>,
     looted_shulkers: HashSet<[i32; 3]>,
     pending_outbound: Vec<ProtocolPayload>,
     pending_directives: VecDeque<BotDirective>,
     live_bridge: SpeedBridgeController,
+    chunk_nav: ChunkAStarNavigator,
     orbit_ticks: u32,
+    social_emote_ticks: u16,
+    social_return_directive: Option<BotDirective>,
+    directive_timer_ticks: u16,
+    relative_goal: Option<Vec3>,
+    turn_target: Option<(f32, f32)>,
+    pillar_remaining: u8,
+    shots_remaining: u8,
+    bow_draw_ticks: u8,
+    mining_target: Option<[i32; 3]>,
+    mining_ticks: u16,
+    queued_chat_replies: VecDeque<(u64, String)>,
+    utility_evaluator: CombatUtilityEvaluator,
+    pvp_executor: PvpCombatExecutor,
+    reflex_last_callout_tick: u64,
+    reflex_return_directive: Option<BotDirective>,
+    combat_start_tick: u64,
+    combat_was_player_threat: bool,
+    idle_glance_ticks: u32,
+    idle_glance_yaw: f32,
+    idle_glance_pitch: f32,
+    kb_jump_rolled_tick: u64,
+    kb_jump_approved: bool,
+    last_env_summary: String,
     last_obs: Option<LegitObservation>,
     last_tactic: String,
     last_rationale: String,
@@ -289,12 +401,39 @@ impl BotEngineRunner {
             active_threat_tag: None,
             last_threat_callout_tick: 0,
             shulker_task: None,
+            inv_task: None,
+            container_task: None,
+            craft_task: None,
             known_shulkers: Vec::new(),
             looted_shulkers: HashSet::new(),
             pending_outbound: Vec::new(),
             pending_directives: VecDeque::new(),
             live_bridge: SpeedBridgeController::default(),
+            chunk_nav: ChunkAStarNavigator::default(),
             orbit_ticks: 0,
+            social_emote_ticks: 0,
+            social_return_directive: None,
+            directive_timer_ticks: 0,
+            relative_goal: None,
+            turn_target: None,
+            pillar_remaining: 0,
+            shots_remaining: 0,
+            bow_draw_ticks: 0,
+            mining_target: None,
+            mining_ticks: 0,
+            queued_chat_replies: VecDeque::new(),
+            utility_evaluator: CombatUtilityEvaluator::new(CombatUtilityConfig::default()),
+            pvp_executor: PvpCombatExecutor::default(),
+            reflex_last_callout_tick: 0,
+            reflex_return_directive: None,
+            combat_start_tick: 0,
+            combat_was_player_threat: false,
+            idle_glance_ticks: 0,
+            idle_glance_yaw: 0.0,
+            idle_glance_pitch: 0.0,
+            kb_jump_rolled_tick: 0,
+            kb_jump_approved: false,
+            last_env_summary: String::new(),
             last_obs: None,
             last_tactic: "initializing".to_string(),
             last_rationale: "Engine initialized; awaiting first tactical tick".to_string(),
@@ -608,8 +747,11 @@ impl BotEngineRunner {
                             );
                             let _ = self.mind_store.save();
 
-                            if let Some(mc) = &self.mc_client {
-                                mc.send_chat(styled_reply.clone());
+                            if self.mc_client.is_some() {
+                                let char_delay = (styled_reply.chars().count() as u64 / 6).min(12);
+                                let send_at = self.tick_counter + 14 + char_delay;
+                                self.queued_chat_replies
+                                    .push_back((send_at, styled_reply.clone()));
                             }
                             if self
                                 .send_envelope(
@@ -1030,16 +1172,25 @@ impl BotEngineRunner {
         bg_tx: mpsc::UnboundedSender<BgTrainerEvent>,
     ) {
         let mut nearby_players = Vec::new();
-        let (bot_pos, bot_hp) = if let Some(mc) = &self.mc_client {
+        let mut nearby_mobs = Vec::new();
+        let (bot_pos, bot_hp, bot_hunger) = if let Some(mc) = &self.mc_client {
             if let Ok(live) = mc.state.lock() {
                 let p = live.player.position;
                 for ent in live.entities.values() {
                     let d = p.distance(ent.position);
-                    nearby_players.push((ent.tag.clone(), ent.position.to_array(), d));
+                    match ent.kind {
+                        EntityKind::Player => {
+                            nearby_players.push((ent.tag.clone(), ent.position.to_array(), d));
+                        }
+                        EntityKind::Mob if d <= 20.0 => {
+                            nearby_mobs.push((ent.tag.clone(), d));
+                        }
+                        _ => {}
+                    }
                 }
-                (p.to_array(), live.player.hp)
+                (p.to_array(), live.player.hp, live.player.hunger)
             } else {
-                (self.sim.player.position.to_array(), self.sim.player.hp)
+                (self.sim.player.position.to_array(), self.sim.player.hp, 20)
             }
         } else {
             let p = self.sim.player.position;
@@ -1049,13 +1200,52 @@ impl BotEngineRunner {
                 self.sim.opponent.position.to_array(),
                 d,
             ));
-            (p.to_array(), self.sim.player.hp)
+            (p.to_array(), self.sim.player.hp, 20)
         };
 
-        let (nearby_shulkers, inv_summary) = if let Some(mc) = &self.mc_client {
-            (mc.known_shulkers(), mc.inventory_summary())
-        } else {
-            (self.known_shulkers.clone(), String::new())
+        let (nearby_shulkers, inv_summary, (worn_armor, offhand_item, bag_items, unequipped_armor), held_item) =
+            if let Some(mc) = &self.mc_client {
+                (mc.known_shulkers(), mc.inventory_summary(), mc.inventory_details(), mc.held_item_name())
+            } else {
+                (self.known_shulkers.clone(), String::new(), (Vec::new(), None, Vec::new(), Vec::new()), None)
+            };
+        let commander_ref = self.mind_store.commander_name();
+        let activity_label = match &self.active_directive {
+            BotDirective::FollowPlayer { target_name, .. } => {
+                format!("following {}", target_name.as_deref().unwrap_or(commander_ref))
+            }
+            BotDirective::ComeToPlayer { target_name, .. } => {
+                format!("walking to {}", target_name.as_deref().unwrap_or(commander_ref))
+            }
+            BotDirective::MoveRelative { .. } | BotDirective::MoveDirection { .. } => {
+                "moving as asked".to_string()
+            }
+            BotDirective::Turn { .. } => "turning around".to_string(),
+            BotDirective::Wait { .. } => "waiting a second".to_string(),
+            BotDirective::HoldShield { .. } => "holding shield up".to_string(),
+            BotDirective::AttackOnce { .. } => "landing a quick hit".to_string(),
+            BotDirective::AttackMob { mob_query, .. } => {
+                format!("hunting {}", mob_query.as_deref().unwrap_or("mob"))
+            }
+            BotDirective::ShootBow { .. } => "aiming bow".to_string(),
+            BotDirective::ThrowPearl { .. } => "throwing ender pearl".to_string(),
+            BotDirective::PlaceBlock { .. } => "placing blocks".to_string(),
+            BotDirective::BreakBlock { .. } => "mining block".to_string(),
+            BotDirective::SayChat { .. } => "talking in chat".to_string(),
+            BotDirective::GoTo { x, y, z } => format!("heading to ({x:.0}, {y:.0}, {z:.0})"),
+            BotDirective::GuardPosition { .. } => "guarding the area".to_string(),
+            BotDirective::FightPlayer { target_name, .. } => {
+                format!("sparring {}", target_name.as_deref().unwrap_or("opponent"))
+            }
+            BotDirective::DefendTarget { threat_name, .. } => format!("dealing with {threat_name}"),
+            BotDirective::GearUpShulker => "gearing up from a shulker".to_string(),
+            BotDirective::EquipInventory { .. } => "equipping armor from my inventory".to_string(),
+            BotDirective::CraftItem { item_query, .. } => format!("crafting {item_query}"),
+            BotDirective::ContainerAction { .. } => "checking a container".to_string(),
+            BotDirective::OrbitPlayer { .. } => "circling around".to_string(),
+            BotDirective::Crouch { enabled: true } => "crouching".to_string(),
+            BotDirective::SpeedBridge { .. } => "bridging".to_string(),
+            _ => "chilling nearby".to_string(),
         };
         let ctx = BrainContextSnapshot::build_with_mind(
             &sender,
@@ -1066,7 +1256,12 @@ impl BotEngineRunner {
             &self.knowledge,
             self.mind_store.mind(),
         )
-        .with_live_world(nearby_shulkers, inv_summary);
+        .with_live_world(nearby_shulkers, inv_summary)
+        .with_environment(self.last_env_summary.clone())
+        .with_activity(activity_label)
+        .with_inventory_details(worn_armor, offhand_item, bag_items, unequipped_armor)
+        .with_world_vitals(bot_hunger, nearby_mobs)
+        .with_held_item(held_item);
         let brain = self.llm_brain.clone();
         tokio::spawn(async move {
             let guard = brain.read().await;
@@ -1076,6 +1271,19 @@ impl BotEngineRunner {
     }
 
     fn apply_chat_directive(&mut self, dir: BotDirective) {
+        self.directive_timer_ticks = 0;
+        self.relative_goal = None;
+        self.turn_target = None;
+        self.pillar_remaining = 0;
+        self.shots_remaining = 0;
+        self.bow_draw_ticks = 0;
+        self.mining_target = None;
+        self.mining_ticks = 0;
+        if let Some(mc) = &self.mc_client {
+            if mc.state.lock().map_or(false, |s| s.using_item) {
+                mc.send_control(McControlCommand::StopUsingItem);
+            }
+        }
         match dir {
             BotDirective::SwitchRuleset { ruleset } => {
                 self.config.combat_ruleset = ruleset;
@@ -1094,11 +1302,71 @@ impl BotEngineRunner {
                     preferred_tactic,
                 };
             }
+            BotDirective::AttackOnce { target_name } => {
+                self.sparring_authorized = match &target_name {
+                    Some(name) => self.mind_store.is_commander(name),
+                    None => true,
+                };
+                self.directive_timer_ticks = 90;
+                self.active_directive = BotDirective::AttackOnce { target_name };
+            }
+            BotDirective::ShootBow { target_name, shots } => {
+                self.sparring_authorized = match &target_name {
+                    Some(name) => self.mind_store.is_commander(name),
+                    None => true,
+                };
+                self.shots_remaining = shots.clamp(1, 5);
+                self.bow_draw_ticks = 0;
+                self.directive_timer_ticks = 160;
+                self.active_directive = BotDirective::ShootBow { target_name, shots };
+            }
+            BotDirective::Wait { ticks } => {
+                self.sparring_authorized = false;
+                self.directive_timer_ticks = ticks.max(1);
+                self.active_directive = BotDirective::Wait { ticks };
+            }
+            BotDirective::HoldShield { ticks } => {
+                self.sparring_authorized = false;
+                self.directive_timer_ticks = ticks.max(10);
+                self.active_directive = BotDirective::HoldShield { ticks };
+            }
+            BotDirective::PlaceBlock {
+                query,
+                target_offset,
+                pillar_height,
+            } => {
+                self.sparring_authorized = false;
+                self.pillar_remaining = pillar_height;
+                self.directive_timer_ticks = 90;
+                self.active_directive = BotDirective::PlaceBlock {
+                    query,
+                    target_offset,
+                    pillar_height,
+                };
+            }
+            BotDirective::MoveRelative { .. } | BotDirective::MoveDirection { .. } => {
+                self.sparring_authorized = false;
+                self.chunk_nav.reset();
+                self.directive_timer_ticks = 180;
+                self.active_directive = dir;
+            }
+            BotDirective::Turn { .. } => {
+                self.sparring_authorized = false;
+                self.directive_timer_ticks = 30;
+                self.active_directive = dir;
+            }
             BotDirective::StopHold => {
                 self.sparring_authorized = false;
+                self.utility_evaluator.config.sword_only_smp = false;
                 self.active_threat_tag = None;
                 self.shulker_task = None;
+                self.inv_task = None;
+                self.container_task = None;
+                self.craft_task = None;
                 self.pending_directives.clear();
+                self.reflex_return_directive = None;
+                self.social_return_directive = None;
+                self.chunk_nav.reset();
                 self.active_directive = BotDirective::StopHold;
                 for ev in self.motor.release_all_keys() {
                     self.input.emit(&ev);
@@ -1110,11 +1378,67 @@ impl BotEngineRunner {
             BotDirective::GearUpShulker => {
                 self.sparring_authorized = false;
                 self.shulker_task = None;
+                self.inv_task = None;
+                self.container_task = None;
+                self.craft_task = None;
                 self.looted_shulkers.clear();
+                self.chunk_nav.reset();
                 self.active_directive = BotDirective::GearUpShulker;
+            }
+            BotDirective::EquipInventory { .. }
+            | BotDirective::UnequipArmor { .. }
+            | BotDirective::OrganizeInventory
+            | BotDirective::EatFood { .. }
+            | BotDirective::EquipItem { .. }
+            | BotDirective::DropItem { .. }
+            | BotDirective::SwapHands => {
+                self.sparring_authorized = false;
+                self.shulker_task = None;
+                self.inv_task = None;
+                self.container_task = None;
+                self.craft_task = None;
+                self.active_directive = dir;
+            }
+            BotDirective::ContainerAction { .. } | BotDirective::CraftItem { .. } => {
+                self.sparring_authorized = false;
+                self.shulker_task = None;
+                self.inv_task = None;
+                self.container_task = None;
+                self.craft_task = None;
+                self.chunk_nav.reset();
+                self.active_directive = dir;
+            }
+            BotDirective::FollowPlayer { .. }
+            | BotDirective::ComeToPlayer { .. }
+            | BotDirective::GoTo { .. }
+            | BotDirective::GuardPosition { .. } => {
+                self.sparring_authorized = false;
+                self.chunk_nav.reset();
+                self.directive_timer_ticks = 240;
+                self.active_directive = dir;
+            }
+            BotDirective::SocialReact { target_name, emote } => {
+                self.social_emote_ticks = 0;
+                self.social_return_directive = match emote {
+                    SocialEmote::WaveCrouch | SocialEmote::Nod => {
+                        if matches!(
+                            self.active_directive,
+                            BotDirective::FollowPlayer { .. }
+                                | BotDirective::GuardPosition { .. }
+                                | BotDirective::StopHold
+                        ) {
+                            Some(self.active_directive.clone())
+                        } else {
+                            None
+                        }
+                    }
+                    SocialEmote::LookBehind | SocialEmote::StepAside => None,
+                };
+                self.active_directive = BotDirective::SocialReact { target_name, emote };
             }
             other => {
                 self.sparring_authorized = false;
+                self.directive_timer_ticks = 180;
                 self.active_directive = other;
             }
         }
@@ -1126,6 +1450,16 @@ impl BotEngineRunner {
         let Some(mc) = self.mc_client.clone() else {
             return;
         };
+
+        while let Some((send_at, _)) = self.queued_chat_replies.front() {
+            if self.tick_counter >= *send_at {
+                if let Some((_, msg)) = self.queued_chat_replies.pop_front() {
+                    mc.send_chat(msg);
+                }
+            } else {
+                break;
+            }
+        }
 
         let (player, raw_entities, own_entity_id, open_container, player_inventory) = {
             let Ok(live) = mc.state.lock() else {
@@ -1149,6 +1483,17 @@ impl BotEngineRunner {
         self.sim.player.pitch_deg = player.pitch_deg;
         self.sim.player.hp = player.hp;
         self.sim.player.hunger = player.hunger;
+
+        let commander_name = self.mind_store.commander_name().to_string();
+        let sense_opt = mc.sense_environment(&commander_name);
+        let pvp_snap_opt = mc.snapshot_for_pvp();
+        if let Some((ref env, _, _, _, _)) = sense_opt {
+            self.last_env_summary = env.summary_text.clone();
+        }
+        let live_voxels = sense_opt
+            .as_ref()
+            .map(|(_, v, _, _, _)| v.clone())
+            .unwrap_or_else(|| self.sim.voxels.clone());
 
         // 1. React to live damage events (self-defense & leader protection)
         for dmg in mc.drain_damage_events() {
@@ -1179,6 +1524,8 @@ impl BotEngineRunner {
                         }
 
                         self.active_threat_tag = Some(attacker.clone());
+                        self.combat_start_tick = self.tick_counter;
+                        self.combat_was_player_threat = true;
                         self.combat_threat_until_tick = self.tick_counter + 750;
                         self.sparring_authorized = false;
                         self.sync_protected_names();
@@ -1238,9 +1585,140 @@ impl BotEngineRunner {
         let mut intent = MotorIntent::default();
         let mut tactic_label = self.active_directive.short_label();
         let mut rationale_text = format!("Executing chat directive: {tactic_label}");
+        let in_combat = matches!(
+            self.active_directive,
+            BotDirective::FightPlayer { .. }
+                | BotDirective::DefendTarget { .. }
+                | BotDirective::AutonomousPvp
+        );
+        let mut reflex_override = false;
 
-        let directive = self.active_directive.clone();
-        match directive {
+        // 2b. Unified utility-scored survival / blast-defense / healing check outside active combat
+        let is_user_item_task = matches!(
+            self.active_directive,
+            BotDirective::EquipInventory { .. }
+                | BotDirective::UnequipArmor { .. }
+                | BotDirective::OrganizeInventory
+                | BotDirective::EatFood { .. }
+                | BotDirective::EquipItem { .. }
+                | BotDirective::DropItem { .. }
+                | BotDirective::SwapHands
+                | BotDirective::ContainerAction { .. }
+                | BotDirective::CraftItem { .. }
+                | BotDirective::ComeToPlayer { .. }
+                | BotDirective::MoveRelative { .. }
+                | BotDirective::MoveDirection { .. }
+                | BotDirective::Turn { .. }
+                | BotDirective::Wait { .. }
+                | BotDirective::HoldShield { .. }
+                | BotDirective::AttackOnce { .. }
+                | BotDirective::AttackMob { .. }
+                | BotDirective::ShootBow { .. }
+                | BotDirective::ThrowPearl { .. }
+                | BotDirective::PlaceBlock { .. }
+                | BotDirective::BreakBlock { .. }
+                | BotDirective::SayChat { .. }
+                | BotDirective::Jump { .. }
+                | BotDirective::GoTo { .. }
+                | BotDirective::SpeedBridge { .. }
+        );
+        if !in_combat && self.shulker_task.is_none() {
+            if let Some(ref snap) = pvp_snap_opt {
+                let surv_env = EnvironmentState::build_full(
+                    self.tick_counter,
+                    &snap.player,
+                    &snap.chunk_world,
+                    &snap.entities,
+                    &snap.entity_types,
+                    &snap.entity_telemetry,
+                    &snap.player_inventory,
+                    &[],
+                    &self.utility_evaluator.config,
+                    &snap.self_telemetry,
+                );
+                if let Some(eval) = self.utility_evaluator.evaluate_survival_only(&surv_env) {
+                    let allow_preempt = !is_user_item_task
+                        || matches!(
+                            eval.chosen.action,
+                            crate::combat_engine::CombatCandidateAction::RestockTotem { .. }
+                                | crate::combat_engine::CombatCandidateAction::FallClutch { .. }
+                                | crate::combat_engine::CombatCandidateAction::HazardEscape
+                                | crate::combat_engine::CombatCandidateAction::PearlEscape { .. }
+                                | crate::combat_engine::CombatCandidateAction::DefensivePearlHang { .. }
+                                | crate::combat_engine::CombatCandidateAction::BlastFeetDefense
+                        );
+                    if allow_preempt {
+                        reflex_override = true;
+                        let exec = self.pvp_executor.execute(
+                            &eval,
+                            &surv_env,
+                            &mut self.utility_evaluator,
+                            dt_ms,
+                        );
+                        for cmd in exec.commands {
+                            mc.send_control(cmd);
+                        }
+                        intent = exec.intent;
+                        tactic_label = exec.tactic_label;
+                        rationale_text = exec.rationale;
+                    }
+                }
+            }
+        }
+
+        // 2c. Auto hostile-mob defense (self & commander) during Standby / Follow
+        if !reflex_override && self.shulker_task.is_none() {
+            if let Some((ref env, _, _, _, _)) = sense_opt {
+                if matches!(
+                    self.active_directive,
+                    BotDirective::StopHold | BotDirective::FollowPlayer { .. }
+                ) {
+                    let auto_threat = env
+                        .hostile_near_commander
+                        .as_ref()
+                        .map(|(n, _)| (n.clone(), true))
+                        .or_else(|| {
+                            env.nearest_hostile_mob
+                                .as_ref()
+                                .filter(|(_, _, d, _)| *d <= 6.0)
+                                .map(|(n, _, _, _)| (n.clone(), false))
+                        });
+                    if let Some((threat_name, protecting_leader)) = auto_threat {
+                        self.reflex_return_directive = Some(self.active_directive.clone());
+                        self.active_threat_tag = Some(threat_name.clone());
+                        self.combat_start_tick = self.tick_counter;
+                        self.combat_was_player_threat = false;
+                        self.combat_threat_until_tick = self.tick_counter + 600;
+                        self.active_directive = BotDirective::DefendTarget {
+                            threat_name: threat_name.clone(),
+                            protecting_leader,
+                        };
+                        if self.tick_counter.saturating_sub(self.reflex_last_callout_tick) > 450 {
+                            self.reflex_last_callout_tick = self.tick_counter;
+                            let who = if protecting_leader {
+                                commander_name.as_str()
+                            } else {
+                                "me"
+                            };
+                            let callouts = [
+                                format!("got a {threat_name} near {who}, handling it"),
+                                format!("clearing out {threat_name} right here"),
+                                format!("{threat_name} jumped in, taking care of it"),
+                            ];
+                            let idx = (self.tick_counter as usize) % callouts.len();
+                            mc.send_chat(callouts[idx].clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let env_ref = sense_opt.as_ref().map(|(e, _, _, _, _)| e);
+        let chunks_ref = pvp_snap_opt.as_ref().map(|s| &s.chunk_world);
+
+        if !reflex_override {
+            let directive = self.active_directive.clone();
+            match directive {
             BotDirective::StopHold => {
                 if let Some(target) = find_entity(&None) {
                     let dist = player.position.distance(target.position);
@@ -1252,7 +1730,27 @@ impl BotEngineRunner {
                         intent.target_yaw_deg = Some(yaw);
                         intent.target_pitch_deg = Some(pitch);
                         intent.target_id = Some(target.id.clone());
+                    } else {
+                        self.idle_glance_ticks = self.idle_glance_ticks.wrapping_add(1);
+                        if self.idle_glance_ticks % 95 == 1 {
+                            let h = fnv_seed(&self.config.bot_id)
+                                .wrapping_add(self.tick_counter * 1103515245);
+                            self.idle_glance_yaw = wrap_angle_deg(player.yaw_deg + (((h % 70) as f32) - 35.0));
+                            self.idle_glance_pitch = (((h >> 8) % 18) as f32) - 9.0;
+                        }
+                        intent.target_yaw_deg = Some(self.idle_glance_yaw);
+                        intent.target_pitch_deg = Some(self.idle_glance_pitch);
                     }
+                } else {
+                    self.idle_glance_ticks = self.idle_glance_ticks.wrapping_add(1);
+                    if self.idle_glance_ticks % 95 == 1 {
+                        let h = fnv_seed(&self.config.bot_id)
+                            .wrapping_add(self.tick_counter * 1103515245);
+                        self.idle_glance_yaw = wrap_angle_deg(player.yaw_deg + (((h % 80) as f32) - 40.0));
+                        self.idle_glance_pitch = (((h >> 8) % 18) as f32) - 9.0;
+                    }
+                    intent.target_yaw_deg = Some(self.idle_glance_yaw);
+                    intent.target_pitch_deg = Some(self.idle_glance_pitch);
                 }
             }
             BotDirective::FollowPlayer {
@@ -1261,16 +1759,34 @@ impl BotEngineRunner {
             } => {
                 if let Some(target) = find_entity(&target_name) {
                     let dist = player.position.distance(target.position);
-                    let (yaw, pitch) = look_angles(
-                        eye,
-                        Vec3::new(target.position.x, target.position.y + 1.5, target.position.z),
-                    );
-                    intent.target_yaw_deg = Some(yaw);
-                    intent.target_pitch_deg = Some(pitch);
-                    intent.target_id = Some(target.id.clone());
                     if dist > distance {
-                        intent.move_w = true;
-                        intent.sprint = dist > distance + 2.0;
+                        if let Some(chunks) = chunks_ref {
+                            intent = self.chunk_nav.step_toward(
+                                &player,
+                                chunks,
+                                env_ref,
+                                target.position,
+                                dist > distance + 2.0,
+                            );
+                        } else {
+                            let (yaw, pitch) = look_angles(
+                                eye,
+                                Vec3::new(target.position.x, target.position.y + 1.5, target.position.z),
+                            );
+                            intent.target_yaw_deg = Some(yaw);
+                            intent.target_pitch_deg = Some(pitch);
+                            intent.move_w = true;
+                            intent.sprint = dist > distance + 2.0;
+                        }
+                        intent.target_id = Some(target.id.clone());
+                    } else {
+                        let (yaw, pitch) = look_angles(
+                            eye,
+                            Vec3::new(target.position.x, target.position.y + 1.5, target.position.z),
+                        );
+                        intent.target_yaw_deg = Some(yaw);
+                        intent.target_pitch_deg = Some(pitch);
+                        intent.target_id = Some(target.id.clone());
                     }
                     rationale_text = format!(
                         "Following {} (dist={:.1}m, target={:.1}m)",
@@ -1316,9 +1832,18 @@ impl BotEngineRunner {
                 let dx = goal.x - player.position.x;
                 let dz = goal.z - player.position.z;
                 let horiz = (dx * dx + dz * dz).sqrt();
-                if horiz <= 1.2 {
+                let dy = (goal.y - player.position.y).abs();
+                if horiz <= 1.2 && dy <= 1.5 {
                     self.active_directive = BotDirective::StopHold;
                     rationale_text = format!("Arrived at ({x:.1}, {y:.1}, {z:.1})");
+                } else if let Some(chunks) = chunks_ref {
+                    intent = self.chunk_nav.step_toward(
+                        &player,
+                        chunks,
+                        env_ref,
+                        goal,
+                        horiz > 3.5,
+                    );
                 } else {
                     let (yaw, pitch) = look_angles(eye, Vec3::new(goal.x, goal.y + 1.4, goal.z));
                     intent.target_yaw_deg = Some(yaw);
@@ -1333,10 +1858,20 @@ impl BotEngineRunner {
                 let dz = anchor.z - player.position.z;
                 let horiz = (dx * dx + dz * dz).sqrt();
                 if horiz > radius {
-                    let (yaw, pitch) = look_angles(eye, Vec3::new(anchor.x, anchor.y + 1.4, anchor.z));
-                    intent.target_yaw_deg = Some(yaw);
-                    intent.target_pitch_deg = Some(pitch);
-                    intent.move_w = true;
+                    if let Some(chunks) = chunks_ref {
+                        intent = self.chunk_nav.step_toward(
+                            &player,
+                            chunks,
+                            env_ref,
+                            anchor,
+                            horiz > radius + 3.0,
+                        );
+                    } else {
+                        let (yaw, pitch) = look_angles(eye, Vec3::new(anchor.x, anchor.y + 1.4, anchor.z));
+                        intent.target_yaw_deg = Some(yaw);
+                        intent.target_pitch_deg = Some(pitch);
+                        intent.move_w = true;
+                    }
                 } else if let Some(target) = find_entity(&None) {
                     let (yaw, pitch) = look_angles(
                         eye,
@@ -1385,7 +1920,7 @@ impl BotEngineRunner {
             BotDirective::SpeedBridge { ticks_remaining } => {
                 if let Some((b_intent, note)) =
                     self.live_bridge
-                        .compute_intent(&player, &self.sim.voxels, player.yaw_deg)
+                        .compute_intent(&player, &live_voxels, player.yaw_deg)
                 {
                     intent = b_intent;
                     rationale_text = note;
@@ -1399,13 +1934,17 @@ impl BotEngineRunner {
                 }
             }
             BotDirective::FightPlayer { .. } | BotDirective::AutonomousPvp => {
-                let (target_name, preferred_tactic) = match directive {
+                let (target_name, sword_only_smp) = match &directive {
                     BotDirective::FightPlayer {
                         target_name,
                         preferred_tactic,
-                    } => (target_name, preferred_tactic),
-                    _ => (None, None),
+                    } => (
+                        target_name.clone(),
+                        preferred_tactic.as_deref() == Some("sword_smp"),
+                    ),
+                    _ => (None, false),
                 };
+                self.utility_evaluator.config.sword_only_smp = sword_only_smp;
 
                 // CRITICAL LEADER PROTECTION: never target commander unless sparring_authorized
                 let allowed_entities: Vec<_> = if self.sparring_authorized {
@@ -1434,11 +1973,18 @@ impl BotEngineRunner {
                     allowed_entities
                 };
 
-                let (c_intent, c_tactic, c_rationale) =
-                    self.run_live_combat_policy(&player, &filtered_entities, preferred_tactic);
-                intent = c_intent;
-                tactic_label = c_tactic;
-                rationale_text = c_rationale;
+                if let Some(ref snap) = pvp_snap_opt {
+                    let (c_intent, c_tactic, c_rationale) = self.evaluate_and_execute_pvp(
+                        snap,
+                        &filtered_entities,
+                        &live_voxels,
+                        &mc,
+                        dt_ms,
+                    );
+                    intent = c_intent;
+                    tactic_label = c_tactic;
+                    rationale_text = c_rationale;
+                }
             }
             BotDirective::DefendTarget {
                 threat_name,
@@ -1453,14 +1999,41 @@ impl BotEngineRunner {
                     .cloned()
                     .collect();
 
-                if threat_entities.is_empty() || self.tick_counter > self.combat_threat_until_tick {
+                let too_far_while_following = !self.combat_was_player_threat
+                    && matches!(self.reflex_return_directive, Some(BotDirective::FollowPlayer { .. }))
+                    && env_ref.is_some_and(|e| e.commander_dist.is_some_and(|d| d > 10.0));
+
+                if too_far_while_following {
                     self.active_threat_tag = None;
-                    self.active_directive = BotDirective::StopHold;
-                    mc.send_chat("Threat neutralized. Returning to standby.".to_string());
-                    rationale_text = "Threat neutralized; returning to standby".to_string();
-                } else {
-                    let (c_intent, c_tactic, c_rationale) =
-                        self.run_live_combat_policy(&player, &threat_entities, None);
+                    let restore = self
+                        .reflex_return_directive
+                        .take()
+                        .unwrap_or(BotDirective::StopHold);
+                    self.active_directive = restore;
+                    rationale_text = "Staying tethered to commander; breaking off mob chase".to_string();
+                } else if threat_entities.is_empty() || self.tick_counter > self.combat_threat_until_tick {
+                    self.active_threat_tag = None;
+                    let restore = self
+                        .reflex_return_directive
+                        .take()
+                        .unwrap_or(BotDirective::StopHold);
+                    self.active_directive = restore;
+                    let combat_dur = self.tick_counter.saturating_sub(self.combat_start_tick);
+                    if (self.combat_was_player_threat || combat_dur >= 90)
+                        && self.tick_counter.saturating_sub(self.reflex_last_callout_tick) > 450
+                    {
+                        self.reflex_last_callout_tick = self.tick_counter;
+                        mc.send_chat("all clear".to_string());
+                    }
+                    rationale_text = "Threat neutralized; returning to previous posture".to_string();
+                } else if let Some(ref snap) = pvp_snap_opt {
+                    let (c_intent, c_tactic, c_rationale) = self.evaluate_and_execute_pvp(
+                        snap,
+                        &threat_entities,
+                        &live_voxels,
+                        &mc,
+                        dt_ms,
+                    );
                     intent = c_intent;
                     tactic_label = c_tactic;
                     let role = if protecting_leader {
@@ -1471,11 +2044,214 @@ impl BotEngineRunner {
                     rationale_text = format!("Defending {role} vs {threat_name}: {c_rationale}");
                 }
             }
+            BotDirective::SocialReact { target_name, emote } => {
+                self.social_emote_ticks = self.social_emote_ticks.saturating_add(1);
+                if let Some(target) = find_entity(&target_name) {
+                    let (yaw, pitch) = look_angles(
+                        eye,
+                        Vec3::new(target.position.x, target.position.y + 1.5, target.position.z),
+                    );
+                    intent.target_yaw_deg = Some(yaw);
+                    intent.target_pitch_deg = Some(pitch);
+                }
+                let t = self.social_emote_ticks;
+                let done = match emote {
+                    SocialEmote::WaveCrouch => {
+                        intent.sneak = (2..=6).contains(&t) || (10..=14).contains(&t);
+                        t >= 20
+                    }
+                    SocialEmote::Nod => {
+                        intent.target_pitch_deg = Some(if (2..=6).contains(&t) {
+                            22.0
+                        } else if (7..=11).contains(&t) {
+                            -10.0
+                        } else if (12..=15).contains(&t) {
+                            18.0
+                        } else {
+                            0.0
+                        });
+                        t >= 18
+                    }
+                    SocialEmote::LookBehind => {
+                        intent.target_yaw_deg = Some(wrap_angle_deg(player.yaw_deg + 170.0));
+                        intent.target_pitch_deg = Some(0.0);
+                        t >= 18
+                    }
+                    SocialEmote::StepAside => {
+                        intent.move_d = t <= 12;
+                        t >= 14
+                    }
+                };
+                if done {
+                    self.active_directive = self
+                        .social_return_directive
+                        .take()
+                        .unwrap_or(BotDirective::StopHold);
+                }
+                rationale_text = format!("Social emote {emote:?}");
+            }
             BotDirective::GearUpShulker => {
                 self.step_shulker_gear_up(
                     &player,
                     &open_container,
                     &player_inventory,
+                    chunks_ref,
+                    env_ref,
+                    &mc,
+                    &mut intent,
+                    &mut rationale_text,
+                );
+            }
+            BotDirective::EquipInventory {
+                filter,
+                include_offhand,
+                include_weapon,
+            } => {
+                self.step_equip_inventory(
+                    &player_inventory,
+                    &mc,
+                    filter,
+                    include_offhand,
+                    include_weapon,
+                    &mut intent,
+                    &mut rationale_text,
+                );
+            }
+            BotDirective::UnequipArmor { filter } => {
+                self.step_unequip_armor(&player_inventory, &mc, filter, &mut rationale_text);
+            }
+            BotDirective::OrganizeInventory => {
+                self.step_organize_inventory(&player_inventory, &mc, &mut rationale_text);
+            }
+            BotDirective::EquipItem { query, offhand } => {
+                let matched = (9u16..45)
+                    .filter_map(|s| {
+                        let &(id, cnt) = player_inventory.get(&s)?;
+                        if cnt > 0 && item_matches_query(id, &query) {
+                            let tier = armor_piece_info(id)
+                                .map(|(_, t)| t)
+                                .or_else(|| weapon_tier(id))
+                                .unwrap_or(1);
+                            Some((s, id, tier))
+                        } else {
+                            None
+                        }
+                    })
+                    .max_by_key(|&(_, _, tier)| tier);
+
+                if let Some((slot, id, _)) = matched {
+                    let clean_name = mc_item_name(id).replace('_', " ");
+                    if offhand {
+                        mc.send_control(McControlCommand::SwapSlot {
+                            container_id: 0,
+                            state_id: 0,
+                            slot: slot as i16,
+                            button: 40,
+                        });
+                        mc.send_chat(format!("put {clean_name} in offhand"));
+                    } else if (36..=44).contains(&slot) {
+                        intent.desired_slot = Some((slot - 35) as u8);
+                        mc.send_chat(format!("holding {clean_name}"));
+                    } else {
+                        mc.send_control(McControlCommand::SwapSlot {
+                            container_id: 0,
+                            state_id: 0,
+                            slot: slot as i16,
+                            button: 0,
+                        });
+                        intent.desired_slot = Some(1);
+                        mc.send_chat(format!("pulled out {clean_name}"));
+                    }
+                } else {
+                    mc.send_chat(format!("don't have any {query} in my inventory right now"));
+                }
+                self.active_directive = BotDirective::StopHold;
+                rationale_text = format!("EquipItem({query}, offhand={offhand})");
+            }
+            BotDirective::DropItem {
+                query,
+                all,
+                recipient,
+            } => {
+                if let Some(target) = find_entity(&recipient) {
+                    let (yaw, pitch) = look_angles(
+                        eye,
+                        Vec3::new(target.position.x, target.position.y + 1.5, target.position.z),
+                    );
+                    intent.target_yaw_deg = Some(yaw);
+                    intent.target_pitch_deg = Some(pitch);
+                }
+                let slot_match = (9u16..=45)
+                    .filter_map(|s| {
+                        let &(id, cnt) = player_inventory.get(&s)?;
+                        if cnt > 0 && item_matches_query(id, &query) {
+                            Some((s, id, cnt))
+                        } else {
+                            None
+                        }
+                    })
+                    .next();
+                if let Some((slot, id, cnt)) = slot_match {
+                    let clean = mc_item_name(id).replace('_', " ");
+                    mc.send_control(McControlCommand::DropSlot {
+                        container_id: 0,
+                        state_id: 0,
+                        slot: slot as i16,
+                        whole_stack: all,
+                    });
+                    if all && cnt > 1 {
+                        mc.send_chat(format!("dropped {cnt}x {clean}"));
+                    } else {
+                        mc.send_chat(format!("dropped {clean}"));
+                    }
+                } else {
+                    mc.send_chat(format!("i don't have any {query} to drop"));
+                }
+                self.active_directive = BotDirective::StopHold;
+                rationale_text = format!("DropItem({query})");
+            }
+            BotDirective::SwapHands => {
+                mc.send_control(McControlCommand::SwapOffhand);
+                self.active_directive = BotDirective::StopHold;
+                rationale_text = "Swapped hands".to_string();
+            }
+            BotDirective::EatFood { prefer_gapple } => {
+                self.step_eat_food(
+                    &player_inventory,
+                    prefer_gapple,
+                    &mc,
+                    &mut intent,
+                    &mut rationale_text,
+                );
+            }
+            BotDirective::ContainerAction {
+                kind,
+                op,
+                item_query,
+            } => {
+                self.step_container_action(
+                    &player,
+                    &open_container,
+                    &player_inventory,
+                    chunks_ref,
+                    env_ref,
+                    kind,
+                    op,
+                    item_query,
+                    &mc,
+                    &mut intent,
+                    &mut rationale_text,
+                );
+            }
+            BotDirective::CraftItem { item_query, count } => {
+                self.step_craft_item(
+                    &player,
+                    &open_container,
+                    &player_inventory,
+                    chunks_ref,
+                    env_ref,
+                    &item_query,
+                    count,
                     &mc,
                     &mut intent,
                     &mut rationale_text,
@@ -1485,6 +2261,546 @@ impl BotEngineRunner {
                 self.config.combat_ruleset = ruleset;
                 self.sim.ruleset = ruleset;
                 self.active_directive = BotDirective::StopHold;
+            }
+            BotDirective::ComeToPlayer {
+                target_name,
+                distance,
+                offset_behind,
+            } => {
+                let target_player = target_name
+                    .as_deref()
+                    .and_then(|nm| {
+                        let nl = nm.to_lowercase();
+                        raw_entities.iter().find(|e| e.kind == EntityKind::Player && e.tag.to_lowercase() == nl)
+                    })
+                    .or_else(|| {
+                        raw_entities
+                            .iter()
+                            .filter(|e| e.kind == EntityKind::Player)
+                            .min_by(|a, b| {
+                                player
+                                    .position
+                                    .distance(a.position)
+                                    .partial_cmp(&player.position.distance(b.position))
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                    });
+                if let Some(target) = target_player {
+                    let goal = if offset_behind > 0.2 {
+                        let tyaw = pvp_snap_opt
+                            .as_ref()
+                            .and_then(|s| {
+                                s.entities
+                                    .iter()
+                                    .find(|(_, e)| e.id == target.id)
+                                    .and_then(|(eid, _)| s.entity_telemetry.get(eid))
+                                    .map(|t| t.yaw_deg)
+                            })
+                            .unwrap_or(player.yaw_deg);
+                        let yrad = tyaw.to_radians();
+                        Vec3::new(
+                            target.position.x + yrad.sin() * offset_behind,
+                            target.position.y,
+                            target.position.z - yrad.cos() * offset_behind,
+                        )
+                    } else {
+                        target.position
+                    };
+                    let horiz = ((goal.x - player.position.x).powi(2) + (goal.z - player.position.z).powi(2)).sqrt();
+                    let reach_thresh = if offset_behind > 0.2 { 1.1 } else { distance };
+                    if horiz <= reach_thresh || self.directive_timer_ticks <= 1 {
+                        let (yaw, pitch) = look_angles(eye, Vec3::new(target.position.x, target.position.y + 1.5, target.position.z));
+                        intent.target_yaw_deg = Some(yaw);
+                        intent.target_pitch_deg = Some(pitch);
+                        self.active_directive = BotDirective::StopHold;
+                        rationale_text = format!("Arrived near {}", target.tag);
+                    } else {
+                        self.directive_timer_ticks = self.directive_timer_ticks.saturating_sub(1);
+                        if let Some(chunks) = chunks_ref {
+                            intent = self.chunk_nav.step_toward(&player, chunks, env_ref, goal, horiz > reach_thresh + 2.5);
+                        } else {
+                            let (yaw, pitch) = look_angles(eye, Vec3::new(goal.x, goal.y + 1.4, goal.z));
+                            intent.target_yaw_deg = Some(yaw);
+                            intent.target_pitch_deg = Some(pitch);
+                            intent.move_w = true;
+                            intent.sprint = horiz > reach_thresh + 2.5;
+                        }
+                        rationale_text = format!("Moving to {} ({horiz:.1}m)", target.tag);
+                    }
+                } else {
+                    self.active_directive = BotDirective::StopHold;
+                    rationale_text = "No target player nearby".to_string();
+                }
+            }
+            BotDirective::MoveRelative {
+                forward,
+                right,
+                sprint,
+                jump,
+            } => {
+                let goal = *self.relative_goal.get_or_insert_with(|| {
+                    let yrad = player.yaw_deg.to_radians();
+                    let sin_y = yrad.sin();
+                    let cos_y = yrad.cos();
+                    let fx = -sin_y;
+                    let fz = cos_y;
+                    let rx = -cos_y;
+                    let rz = -sin_y;
+                    Vec3::new(
+                        player.position.x + fx * forward + rx * right,
+                        player.position.y,
+                        player.position.z + fz * forward + rz * right,
+                    )
+                });
+                let horiz = ((goal.x - player.position.x).powi(2) + (goal.z - player.position.z).powi(2)).sqrt();
+                if horiz <= 0.7 || self.directive_timer_ticks <= 1 {
+                    self.relative_goal = None;
+                    self.active_directive = BotDirective::StopHold;
+                    rationale_text = "Finished relative movement".to_string();
+                } else {
+                    self.directive_timer_ticks = self.directive_timer_ticks.saturating_sub(1);
+                    if let Some(chunks) = chunks_ref {
+                        intent = self.chunk_nav.step_toward(&player, chunks, env_ref, goal, sprint);
+                    } else {
+                        let (yaw, pitch) = look_angles(eye, Vec3::new(goal.x, goal.y + 1.4, goal.z));
+                        intent.target_yaw_deg = Some(yaw);
+                        intent.target_pitch_deg = Some(pitch);
+                        intent.move_w = true;
+                        intent.sprint = sprint;
+                    }
+                    if jump && player.on_ground && self.tick_counter % 12 == 0 {
+                        intent.jump = true;
+                    }
+                    rationale_text = format!("Moving to relative target ({horiz:.1}m left)");
+                }
+            }
+            BotDirective::MoveDirection {
+                cardinal,
+                blocks,
+                sprint,
+            } => {
+                let goal = *self.relative_goal.get_or_insert_with(|| {
+                    let (dx, dz) = match cardinal.as_str() {
+                        "north" => (0.0, -blocks),
+                        "south" => (0.0, blocks),
+                        "east" => (blocks, 0.0),
+                        "west" => (-blocks, 0.0),
+                        _ => (0.0, -blocks),
+                    };
+                    Vec3::new(player.position.x + dx, player.position.y, player.position.z + dz)
+                });
+                let horiz = ((goal.x - player.position.x).powi(2) + (goal.z - player.position.z).powi(2)).sqrt();
+                if horiz <= 0.8 || self.directive_timer_ticks <= 1 {
+                    self.relative_goal = None;
+                    self.active_directive = BotDirective::StopHold;
+                    rationale_text = format!("Finished walking {cardinal}");
+                } else {
+                    self.directive_timer_ticks = self.directive_timer_ticks.saturating_sub(1);
+                    if let Some(chunks) = chunks_ref {
+                        intent = self.chunk_nav.step_toward(&player, chunks, env_ref, goal, sprint);
+                    } else {
+                        let (yaw, pitch) = look_angles(eye, Vec3::new(goal.x, goal.y + 1.4, goal.z));
+                        intent.target_yaw_deg = Some(yaw);
+                        intent.target_pitch_deg = Some(pitch);
+                        intent.move_w = true;
+                        intent.sprint = sprint;
+                    }
+                    rationale_text = format!("Walking {cardinal} ({horiz:.1}m left)");
+                }
+            }
+            BotDirective::Turn {
+                yaw_delta_deg,
+                pitch_deg,
+                look_dir,
+            } => {
+                let (ty, tp) = *self.turn_target.get_or_insert_with(|| {
+                    let target_yaw = if let Some(delta) = yaw_delta_deg {
+                        wrap_angle_deg(player.yaw_deg + delta)
+                    } else if let Some(ref d) = look_dir {
+                        match d.as_str() {
+                            "north" => 180.0,
+                            "south" => 0.0,
+                            "east" => -90.0,
+                            "west" => 90.0,
+                            "around" => wrap_angle_deg(player.yaw_deg + 180.0),
+                            _ => player.yaw_deg,
+                        }
+                    } else {
+                        player.yaw_deg
+                    };
+                    let target_pitch = pitch_deg.unwrap_or(player.pitch_deg).clamp(-89.0, 89.0);
+                    (target_yaw, target_pitch)
+                });
+                intent.target_yaw_deg = Some(ty);
+                intent.target_pitch_deg = Some(tp);
+                self.directive_timer_ticks = self.directive_timer_ticks.saturating_sub(1);
+                let dy = wrap_angle_deg(ty - player.yaw_deg).abs();
+                let dp = (tp - player.pitch_deg).abs();
+                if (dy < 4.0 && dp < 4.0) || self.directive_timer_ticks == 0 {
+                    self.turn_target = None;
+                    self.active_directive = BotDirective::StopHold;
+                    rationale_text = "Completed turn".to_string();
+                } else {
+                    rationale_text = format!("Turning (yaw={ty:.0}°, pitch={tp:.0}°)");
+                }
+            }
+            BotDirective::Wait { .. } => {
+                if self.directive_timer_ticks <= 1 {
+                    self.active_directive = BotDirective::StopHold;
+                    rationale_text = "Wait finished".to_string();
+                } else {
+                    self.directive_timer_ticks -= 1;
+                    rationale_text = format!("Waiting ({} ticks left)", self.directive_timer_ticks);
+                }
+            }
+            BotDirective::HoldShield { .. } => {
+                let off_is_shield = player_inventory.get(&45).map_or(false, |&(id, cnt)| cnt > 0 && mc_item_name(id) == "shield");
+                if !off_is_shield {
+                    if let Some((slot, _, _)) = (9u16..45)
+                        .filter_map(|s| {
+                            let &(id, cnt) = player_inventory.get(&s)?;
+                            if cnt > 0 && mc_item_name(id) == "shield" { Some((s, id, cnt)) } else { None }
+                        })
+                        .next()
+                    {
+                        mc.send_control(McControlCommand::SwapSlot {
+                            container_id: 0,
+                            state_id: 0,
+                            slot: slot as i16,
+                            button: 40,
+                        });
+                    } else {
+                        mc.send_chat("no shield on me right now".to_string());
+                        self.active_directive = BotDirective::StopHold;
+                        rationale_text = "No shield in inventory".to_string();
+                    }
+                }
+                if matches!(self.active_directive, BotDirective::HoldShield { .. }) {
+                    if !mc.state.lock().map_or(false, |s| s.using_item) {
+                        mc.send_control(McControlCommand::UseHeldItem { hand: 1 });
+                    }
+                    intent.want_rmb = true;
+                    if let Some(target) = find_entity(&None) {
+                        let (yaw, pitch) = look_angles(eye, Vec3::new(target.position.x, target.position.y + 1.4, target.position.z));
+                        intent.target_yaw_deg = Some(yaw);
+                        intent.target_pitch_deg = Some(pitch);
+                    }
+                    self.directive_timer_ticks = self.directive_timer_ticks.saturating_sub(1);
+                    if self.directive_timer_ticks == 0 {
+                        mc.send_control(McControlCommand::StopUsingItem);
+                        self.active_directive = BotDirective::StopHold;
+                        rationale_text = "Lowered shield".to_string();
+                    } else {
+                        rationale_text = format!("Holding shield ({} ticks left)", self.directive_timer_ticks);
+                    }
+                }
+            }
+            BotDirective::AttackOnce { target_name } => {
+                if let Some(target) = find_entity(&target_name) {
+                    let d = player.position.distance(target.position);
+                    let (yaw, pitch) = look_angles(eye, Vec3::new(target.position.x, target.position.y + 1.1, target.position.z));
+                    intent.target_yaw_deg = Some(yaw);
+                    intent.target_pitch_deg = Some(pitch);
+                    intent.target_id = Some(target.id.clone());
+                    self.directive_timer_ticks = self.directive_timer_ticks.saturating_sub(1);
+                    if d <= 2.95 {
+                        if let Some(eid) = mc.state.lock().ok().and_then(|s| {
+                            s.entities.iter().find(|(_, e)| e.tag.eq_ignore_ascii_case(&target.tag)).map(|(&id, _)| id)
+                        }) {
+                            mc.send_control(McControlCommand::AttackEntity { entity_id: eid });
+                        }
+                        self.sparring_authorized = false;
+                        self.sync_protected_names();
+                        self.active_directive = BotDirective::StopHold;
+                        rationale_text = format!("Landed single hit on {}", target.tag);
+                    } else if self.directive_timer_ticks == 0 {
+                        self.sparring_authorized = false;
+                        self.sync_protected_names();
+                        self.active_directive = BotDirective::StopHold;
+                    } else if let Some(chunks) = chunks_ref {
+                        intent = self.chunk_nav.step_toward(&player, chunks, env_ref, target.position, d > 4.0);
+                    } else {
+                        intent.move_w = true;
+                        intent.sprint = d > 4.0;
+                    }
+                } else {
+                    self.sparring_authorized = false;
+                    self.sync_protected_names();
+                    self.active_directive = BotDirective::StopHold;
+                }
+            }
+            BotDirective::AttackMob { mob_query, .. } => {
+                let q_lower = mob_query.as_deref().unwrap_or("mob").to_lowercase();
+                let mut mob_targets: Vec<_> = raw_entities
+                    .iter()
+                    .filter(|e| {
+                        e.kind == EntityKind::Mob
+                            && (q_lower == "mob" || q_lower == "monster" || q_lower == "hostile" || e.tag.to_lowercase().contains(&q_lower))
+                    })
+                    .cloned()
+                    .collect();
+                mob_targets.sort_by(|a, b| {
+                    player
+                        .position
+                        .distance(a.position)
+                        .partial_cmp(&player.position.distance(b.position))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                if mob_targets.is_empty() || self.directive_timer_ticks <= 1 {
+                    self.active_directive = BotDirective::StopHold;
+                    rationale_text = "No matching mobs nearby".to_string();
+                } else {
+                    self.directive_timer_ticks = self.directive_timer_ticks.saturating_sub(1);
+                    if let Some(ref snap) = pvp_snap_opt {
+                        let (c_intent, c_tactic, c_rationale) = self.evaluate_and_execute_pvp(
+                            snap,
+                            &mob_targets[..1],
+                            &live_voxels,
+                            &mc,
+                            dt_ms,
+                        );
+                        intent = c_intent;
+                        tactic_label = c_tactic;
+                        rationale_text = c_rationale;
+                    }
+                }
+            }
+            BotDirective::ShootBow { target_name, .. } => {
+                let bow_slot = (36u16..=44)
+                    .filter_map(|s| {
+                        let &(id, cnt) = player_inventory.get(&s)?;
+                        if cnt > 0 && mc_item_name(id) == "bow" { Some((s - 35) as u8) } else { None }
+                    })
+                    .next();
+                let target_ent = target_name
+                    .as_deref()
+                    .and_then(|q| {
+                        let ql = q.to_lowercase();
+                        raw_entities.iter().find(|e| e.tag.to_lowercase().contains(&ql))
+                    })
+                    .or_else(|| find_entity(&None));
+                if let (Some(hb), Some(target)) = (bow_slot, target_ent) {
+                    mc.send_control(McControlCommand::SelectSlot { slot: hb });
+                    intent.desired_slot = Some(hb);
+                    let d = player.position.distance(target.position);
+                    let pitch_comp = -(d * 0.45).clamp(0.0, 14.0);
+                    let (yaw, base_pitch) = look_angles(eye, Vec3::new(target.position.x, target.position.y + 1.3, target.position.z));
+                    intent.target_yaw_deg = Some(yaw);
+                    intent.target_pitch_deg = Some((base_pitch + pitch_comp).clamp(-85.0, 85.0));
+                    if self.bow_draw_ticks == 0 {
+                        mc.send_control(McControlCommand::UseHeldItem { hand: 0 });
+                    }
+                    self.bow_draw_ticks += 1;
+                    self.directive_timer_ticks = self.directive_timer_ticks.saturating_sub(1);
+                    if self.bow_draw_ticks >= 32 {
+                        mc.send_control(McControlCommand::StopUsingItem);
+                        self.bow_draw_ticks = 0;
+                        self.shots_remaining = self.shots_remaining.saturating_sub(1);
+                        if self.shots_remaining == 0 || self.directive_timer_ticks == 0 {
+                            self.sparring_authorized = false;
+                            self.sync_protected_names();
+                            self.active_directive = BotDirective::StopHold;
+                            rationale_text = format!("Fired bow at {}", target.tag);
+                        }
+                    } else {
+                        rationale_text = format!("Drawing bow ({}/32) on {}", self.bow_draw_ticks, target.tag);
+                    }
+                } else {
+                    if bow_slot.is_none() {
+                        mc.send_chat("no bow in my hotbar right now".to_string());
+                    }
+                    self.sparring_authorized = false;
+                    self.sync_protected_names();
+                    self.active_directive = BotDirective::StopHold;
+                }
+            }
+            BotDirective::ThrowPearl { target_name, x, y, z } => {
+                let pearl_slot = (36u16..=44)
+                    .filter_map(|s| {
+                        let &(id, cnt) = player_inventory.get(&s)?;
+                        if cnt > 0 && mc_item_name(id) == "ender_pearl" { Some((s - 35) as u8) } else { None }
+                    })
+                    .next();
+                if let Some(hb) = pearl_slot {
+                    if let Some(tx) = x {
+                        let ty = y.unwrap_or(player.position.y);
+                        let tz = z.unwrap_or(player.position.z);
+                        let (yaw, pitch) = look_angles(eye, Vec3::new(tx, ty + 1.0, tz));
+                        intent.target_yaw_deg = Some(yaw);
+                        intent.target_pitch_deg = Some((pitch - 8.0).clamp(-80.0, 45.0));
+                    } else if let Some(ref tn) = target_name {
+                        if let Some(t) = find_entity(&Some(tn.clone())) {
+                            let (yaw, pitch) = look_angles(eye, Vec3::new(t.position.x, t.position.y + 1.0, t.position.z));
+                            intent.target_yaw_deg = Some(yaw);
+                            intent.target_pitch_deg = Some((pitch - 6.0).clamp(-80.0, 45.0));
+                        }
+                    }
+                    mc.send_control(McControlCommand::SelectSlot { slot: hb });
+                    mc.send_control(McControlCommand::UseHeldItem { hand: 0 });
+                } else {
+                    mc.send_chat("no ender pearls on my hotbar".to_string());
+                }
+                self.active_directive = BotDirective::StopHold;
+                rationale_text = "Executed ThrowPearl".to_string();
+            }
+            BotDirective::PlaceBlock {
+                query,
+                target_offset,
+                ..
+            } => {
+                let hb_opt = (36u16..=44)
+                    .filter_map(|s| {
+                        let &(id, cnt) = player_inventory.get(&s)?;
+                        if cnt <= 0 {
+                            return None;
+                        }
+                        let matched = query
+                            .as_deref()
+                            .filter(|q| *q != "block" && *q != "blocks")
+                            .map_or_else(|| is_placeable_block_item(id), |q| item_matches_query(id, q));
+                        if matched { Some((s - 35) as u8) } else { None }
+                    })
+                    .next();
+                if let Some(hb) = hb_opt {
+                    mc.send_control(McControlCommand::SelectSlot { slot: hb });
+                    intent.desired_slot = Some(hb);
+                    if self.pillar_remaining > 0 {
+                        intent.target_pitch_deg = Some(86.0);
+                        intent.target_yaw_deg = Some(player.yaw_deg);
+                        if player.on_ground && self.tick_counter % 10 == 0 {
+                            intent.jump = true;
+                            let fx = player.position.x.floor() as i32;
+                            let fy = player.position.y.floor() as i32 - 1;
+                            let fz = player.position.z.floor() as i32;
+                            mc.send_control(McControlCommand::PlaceBlockAt { x: fx, y: fy, z: fz, face: 1 });
+                            self.pillar_remaining -= 1;
+                            if self.pillar_remaining == 0 {
+                                self.active_directive = BotDirective::StopHold;
+                            }
+                        }
+                        self.directive_timer_ticks = self.directive_timer_ticks.saturating_sub(1);
+                        if self.directive_timer_ticks == 0 {
+                            self.active_directive = BotDirective::StopHold;
+                        }
+                        rationale_text = format!("Pillaring up ({} remaining)", self.pillar_remaining);
+                    } else {
+                        let yrad = player.yaw_deg.to_radians();
+                        let fx = -yrad.sin();
+                        let fz = yrad.cos();
+                        let rx = -yrad.cos();
+                        let rz = -yrad.sin();
+                        let wx = (player.position.x + rx * target_offset[0] as f32 + fx * target_offset[2] as f32).floor() as i32;
+                        let wy = player.position.y.floor() as i32 + target_offset[1];
+                        let wz = (player.position.z + rz * target_offset[0] as f32 + fz * target_offset[2] as f32).floor() as i32;
+                        mc.send_control(McControlCommand::PlaceBlockAt { x: wx, y: wy - 1, z: wz, face: 1 });
+                        self.active_directive = BotDirective::StopHold;
+                        rationale_text = format!("Placed block at ({wx},{wy},{wz})");
+                    }
+                } else {
+                    mc.send_chat("no building blocks on my hotbar".to_string());
+                    self.active_directive = BotDirective::StopHold;
+                }
+            }
+            BotDirective::BreakBlock { target_offset, .. } => {
+                let target_blk = *self.mining_target.get_or_insert_with(|| {
+                    let yrad = player.yaw_deg.to_radians();
+                    let fx = -yrad.sin();
+                    let fz = yrad.cos();
+                    let rx = -yrad.cos();
+                    let rz = -yrad.sin();
+                    let wx = (player.position.x + rx * target_offset[0] as f32 + fx * target_offset[2] as f32).floor() as i32;
+                    let mut wy = player.position.y.floor() as i32 + target_offset[1];
+                    let wz = (player.position.z + rz * target_offset[0] as f32 + fz * target_offset[2] as f32).floor() as i32;
+                    if let Some(chunks) = chunks_ref {
+                        if !chunks.is_solid(wx, wy, wz) && chunks.is_solid(wx, wy + 1, wz) {
+                            wy += 1;
+                        }
+                    }
+                    [wx, wy, wz]
+                });
+                let (yaw, pitch) = look_angles(
+                    eye,
+                    Vec3::new(target_blk[0] as f32 + 0.5, target_blk[1] as f32 + 0.5, target_blk[2] as f32 + 0.5),
+                );
+                intent.target_yaw_deg = Some(yaw);
+                intent.target_pitch_deg = Some(pitch);
+                if self.mining_ticks == 0 {
+                    mc.send_control(McControlCommand::StartBreakBlock {
+                        x: target_blk[0],
+                        y: target_blk[1],
+                        z: target_blk[2],
+                        face: 1,
+                    });
+                } else if self.mining_ticks % 6 == 0 {
+                    mc.send_control(McControlCommand::SwingHand);
+                }
+                self.mining_ticks += 1;
+                if self.mining_ticks >= 24 {
+                    mc.send_control(McControlCommand::FinishBreakBlock {
+                        x: target_blk[0],
+                        y: target_blk[1],
+                        z: target_blk[2],
+                        face: 1,
+                    });
+                    self.mining_target = None;
+                    self.mining_ticks = 0;
+                    self.active_directive = BotDirective::StopHold;
+                    rationale_text = format!("Broke block at ({},{},{})", target_blk[0], target_blk[1], target_blk[2]);
+                } else {
+                    rationale_text = format!("Mining ({},{},{}) ({}/24)", target_blk[0], target_blk[1], target_blk[2], self.mining_ticks);
+                }
+            }
+            BotDirective::SayChat { text } => {
+                mc.send_chat(text);
+                self.active_directive = BotDirective::StopHold;
+                rationale_text = "Sent requested chat message".to_string();
+            }
+        }
+        }
+
+        // 3. Non-combat terrain assist + humanized KB jump-reset in combat
+        if let Some((ref env, _, phys_tick, last_kb_tick, last_kb_mag)) = sense_opt {
+            if !reflex_override && !in_combat && intent.move_w {
+                if env.in_water {
+                    intent.jump = true;
+                } else if env.ledge_ahead_jumpable && player.on_ground {
+                    intent.jump = true;
+                } else if env.wall_ahead {
+                    if env.open_left {
+                        intent.move_a = true;
+                    } else if env.open_right {
+                        intent.move_d = true;
+                    }
+                } else if (env.cliff_ahead || env.hazard_ahead)
+                    && !matches!(self.active_directive, BotDirective::Retreat { .. } | BotDirective::SpeedBridge { .. })
+                {
+                    intent.move_w = false;
+                    intent.sprint = false;
+                    if env.open_left {
+                        intent.move_a = true;
+                    } else if env.open_right {
+                        intent.move_d = true;
+                    }
+                }
+            }
+
+            if !reflex_override && in_combat {
+                if last_kb_tick > 0
+                    && phys_tick > last_kb_tick
+                    && phys_tick.saturating_sub(last_kb_tick) <= 3
+                    && last_kb_mag > 0.15
+                    && player.on_ground
+                {
+                    if self.kb_jump_rolled_tick != last_kb_tick {
+                        self.kb_jump_rolled_tick = last_kb_tick;
+                        let roll = (last_kb_tick.wrapping_mul(6364136223846793005) >> 33) % 100;
+                        self.kb_jump_approved = roll < 55;
+                    }
+                    if self.kb_jump_approved {
+                        intent.jump = true;
+                        intent.sprint = true;
+                    }
+                }
             }
         }
 
@@ -1507,50 +2823,54 @@ impl BotEngineRunner {
         }
     }
 
-    fn run_live_combat_policy(
+    fn evaluate_and_execute_pvp(
         &mut self,
-        player: &OwnPlayerState,
-        filtered_entities: &[SceneEntity],
-        preferred_tactic: Option<String>,
+        snap: &crate::mc_client::LivePvpSnapshot,
+        allowed_targets: &[SceneEntity],
+        live_voxels: &VisibleVoxelMap,
+        mc: &McClientHandle,
+        dt_ms: u64,
     ) -> (MotorIntent, String, String) {
-        let first_tag = filtered_entities.first().map(|e| e.tag.as_str());
-        let mut kctx = self.knowledge.query_context(
-            self.sim.ruleset,
-            player.hp,
-            first_tag,
-            false,
-            filtered_entities
-                .first()
-                .map(|e| player.position.distance(e.position)),
+        let env = EnvironmentState::build_full(
+            self.tick_counter,
+            &snap.player,
+            &snap.chunk_world,
+            &snap.entities,
+            &snap.entity_types,
+            &snap.entity_telemetry,
+            &snap.player_inventory,
+            allowed_targets,
+            &self.utility_evaluator.config,
+            &snap.self_telemetry,
         );
-        if let Some(t) = preferred_tactic {
-            kctx.preferred_tactic_hint = Some(t);
+        let eval = self.utility_evaluator.evaluate(&env);
+        let exec = self
+            .pvp_executor
+            .execute(&eval, &env, &mut self.utility_evaluator, dt_ms);
+        for cmd in exec.commands {
+            mc.send_control(cmd);
         }
+
+        let kctx = self.knowledge.query_context(
+            self.sim.ruleset,
+            snap.player.hp,
+            allowed_targets.first().map(|e| e.tag.as_str()),
+            false,
+            env.primary_target.as_ref().map(|t| t.dist),
+        );
+        self.last_rule_ids = kctx.active_rule_ids;
+        self.last_doc_ids = kctx.active_doc_ids;
         let obs = self.perception.observe(
-            player,
-            filtered_entities,
-            &self.sim.voxels,
+            &snap.player,
+            allowed_targets,
+            live_voxels,
             self.sim.ruleset,
             &kctx.conditioning_vec,
             &mut self.guard,
         );
-        let decision = self.tactics.decide(
-            &obs,
-            &self.sim.voxels,
-            &self.policy_handle,
-            &self.knowledge,
-            &kctx,
-            &mut self.guard,
-            false,
-        );
-        self.last_rule_ids = decision.active_rule_ids;
-        self.last_doc_ids = decision.active_knowledge_doc_ids;
         self.last_obs = Some(obs);
-        (
-            decision.motor_intent,
-            decision.action.name().to_string(),
-            decision.rationale,
-        )
+
+        (exec.intent, exec.tactic_label, exec.rationale)
     }
 
     fn step_shulker_gear_up(
@@ -1558,6 +2878,8 @@ impl BotEngineRunner {
         player: &OwnPlayerState,
         open_container: &Option<OpenContainerState>,
         player_inventory: &HashMap<u16, (i32, i32)>,
+        chunks_ref: Option<&ChunkWorld>,
+        env_ref: Option<&EnvironmentSense>,
         mc: &McClientHandle,
         intent: &mut MotorIntent,
         rationale_text: &mut String,
@@ -1610,8 +2932,18 @@ impl BotEngineRunner {
             ShulkerPhase::Approach => {
                 let dist = eye.distance(center);
                 if dist > 3.0 {
-                    intent.move_w = true;
-                    intent.sprint = dist > 4.5;
+                    if let Some(chunks) = chunks_ref {
+                        *intent = self.chunk_nav.step_toward(
+                            player,
+                            chunks,
+                            env_ref,
+                            center,
+                            dist > 4.5,
+                        );
+                    } else {
+                        intent.move_w = true;
+                        intent.sprint = dist > 4.5;
+                    }
                     *rationale_text = format!(
                         "Approaching shulker at ({}, {}, {}) (dist={dist:.1}m)",
                         task.pos[0], task.pos[1], task.pos[2]
@@ -1712,28 +3044,48 @@ impl BotEngineRunner {
                             let armor_slot = 5 + step as u16;
                             let current_tier = player_inventory
                                 .get(&armor_slot)
-                                .map(|&(id, _)| match classify_mc_item(id) {
-                                    LootCategory::Armor(sk, t) if sk == step => t,
-                                    _ => 0,
-                                })
+                                .and_then(|&(id, _)| armor_piece_info(id).filter(|&(s, _)| s == step))
+                                .map(|(_, t)| t)
                                 .unwrap_or(0);
                             let best = (9u16..45)
                                 .filter_map(|s| {
                                     let &(id, _) = player_inventory.get(&s)?;
-                                    match classify_mc_item(id) {
-                                        LootCategory::Armor(sk, t) if sk == step && t > current_tier => {
-                                            Some((s, t))
-                                        }
-                                        _ => None,
+                                    let (sk, t) = armor_piece_info(id)?;
+                                    if sk == step && t > current_tier {
+                                        Some((s, t))
+                                    } else {
+                                        None
                                     }
                                 })
                                 .max_by_key(|&(_, t)| t);
                             if let Some((best_slot, _)) = best {
-                                mc.send_control(McControlCommand::QuickMoveSlot {
-                                    container_id: 0,
-                                    state_id: 0,
-                                    slot: best_slot as i16,
-                                });
+                                if current_tier == 0 {
+                                    mc.send_control(McControlCommand::QuickMoveSlot {
+                                        container_id: 0,
+                                        state_id: 0,
+                                        slot: best_slot as i16,
+                                    });
+                                } else {
+                                    // Occupied armor slot swap: pickup new -> swap onto armor_slot -> return old
+                                    mc.send_control(McControlCommand::PickupSlot {
+                                        container_id: 0,
+                                        state_id: 0,
+                                        slot: best_slot as i16,
+                                        button: 0,
+                                    });
+                                    mc.send_control(McControlCommand::PickupSlot {
+                                        container_id: 0,
+                                        state_id: 0,
+                                        slot: armor_slot as i16,
+                                        button: 0,
+                                    });
+                                    mc.send_control(McControlCommand::PickupSlot {
+                                        container_id: 0,
+                                        state_id: 0,
+                                        slot: best_slot as i16,
+                                        button: 0,
+                                    });
+                                }
                             }
                             task.phase = ShulkerPhase::Equipping {
                                 step: step + 1,
@@ -1815,6 +3167,1069 @@ impl BotEngineRunner {
 
         if keep_task {
             self.shulker_task = Some(task);
+        }
+    }
+
+    fn step_equip_inventory(
+        &mut self,
+        player_inventory: &HashMap<u16, (i32, i32)>,
+        mc: &McClientHandle,
+        filter: Option<String>,
+        include_offhand: bool,
+        include_weapon: bool,
+        intent: &mut MotorIntent,
+        rationale_text: &mut String,
+    ) {
+        if self.inv_task.is_none() {
+            self.inv_task = Some(InventoryTask {
+                kind: InventoryTaskKind::EquipArmor {
+                    step: 0,
+                    sub: 0,
+                    held_slot: None,
+                    filter,
+                    include_offhand,
+                    include_weapon,
+                },
+                wait_ticks: 0,
+                notes: Vec::new(),
+            });
+        }
+        let Some(mut task) = self.inv_task.take() else {
+            return;
+        };
+        let InventoryTaskKind::EquipArmor {
+            mut step,
+            mut sub,
+            mut held_slot,
+            ref filter,
+            include_offhand,
+            include_weapon,
+        } = task.kind
+        else {
+            return;
+        };
+
+        if task.wait_ticks > 0 {
+            task.wait_ticks -= 1;
+            self.inv_task = Some(task);
+            return;
+        }
+
+        let mut done = false;
+        match step {
+            0..=3 => {
+                let armor_slot = 5 + step as u16;
+                let want_elytra = step == 1
+                    && filter
+                        .as_deref()
+                        .is_some_and(|f| f.to_lowercase().contains("elytra"));
+                let piece_ok = match filter.as_deref() {
+                    Some("helmet") => step == 0,
+                    Some("chestplate") | Some("elytra") => step == 1,
+                    Some("leggings") => step == 2,
+                    Some("boots") => step == 3,
+                    _ => true,
+                };
+
+                if !piece_ok {
+                    step += 1;
+                } else if sub == 0 {
+                    let current_tier = player_inventory
+                        .get(&armor_slot)
+                        .and_then(|&(id, _)| armor_piece_info(id).filter(|&(s, _)| s == step))
+                        .map(|(_, t)| t)
+                        .unwrap_or(0);
+                    let best = (9u16..45)
+                        .filter_map(|s| {
+                            let &(id, cnt) = player_inventory.get(&s)?;
+                            if cnt <= 0 {
+                                return None;
+                            }
+                            if let Some(ref f) = filter {
+                                if !item_matches_query(id, f) {
+                                    return None;
+                                }
+                            }
+                            if want_elytra && is_elytra(id) {
+                                return Some((s, id, 10u8));
+                            }
+                            let (sk, t) = armor_piece_info(id)?;
+                            if sk == step && (t > current_tier || want_elytra || filter.is_some()) {
+                                Some((s, id, t))
+                            } else {
+                                None
+                            }
+                        })
+                        .max_by_key(|&(_, _, t)| t);
+
+                    if let Some((best_slot, item_id, _)) = best {
+                        task.notes.push(mc_item_name(item_id).replace('_', " "));
+                        let occupied = player_inventory
+                            .get(&armor_slot)
+                            .map_or(false, |&(id, cnt)| id > 0 && cnt > 0);
+                        if !occupied {
+                            mc.send_control(McControlCommand::QuickMoveSlot {
+                                container_id: 0,
+                                state_id: 0,
+                                slot: best_slot as i16,
+                            });
+                            task.wait_ticks = 2;
+                            step += 1;
+                        } else {
+                            mc.send_control(McControlCommand::PickupSlot {
+                                container_id: 0,
+                                state_id: 0,
+                                slot: best_slot as i16,
+                                button: 0,
+                            });
+                            held_slot = Some(best_slot);
+                            sub = 1;
+                            task.wait_ticks = 2;
+                        }
+                    } else {
+                        step += 1;
+                    }
+                } else if sub == 1 {
+                    mc.send_control(McControlCommand::PickupSlot {
+                        container_id: 0,
+                        state_id: 0,
+                        slot: armor_slot as i16,
+                        button: 0,
+                    });
+                    sub = 2;
+                    task.wait_ticks = 2;
+                } else {
+                    if let Some(old_dst) = held_slot {
+                        mc.send_control(McControlCommand::PickupSlot {
+                            container_id: 0,
+                            state_id: 0,
+                            slot: old_dst as i16,
+                            button: 0,
+                        });
+                    }
+                    held_slot = None;
+                    sub = 0;
+                    step += 1;
+                    task.wait_ticks = 2;
+                }
+            }
+            4 => {
+                if include_offhand {
+                    let has_off = player_inventory
+                        .get(&45)
+                        .map_or(false, |&(id, _)| matches!(classify_mc_item(id), LootCategory::Totem) || id == 1325);
+                    if !has_off {
+                        if let Some(s) = (9u16..45).find(|slot| {
+                            player_inventory.get(slot).map_or(false, |&(id, cnt)| {
+                                cnt > 0 && (id == 1333 || id == 1325)
+                            })
+                        }) {
+                            let id = player_inventory[&s].0;
+                            task.notes.push(format!("offhand {}", mc_item_name(id).replace('_', " ")));
+                            mc.send_control(McControlCommand::SwapSlot {
+                                container_id: 0,
+                                state_id: 0,
+                                slot: s as i16,
+                                button: 40,
+                            });
+                        }
+                    }
+                }
+                step = 5;
+                task.wait_ticks = 2;
+            }
+            5 => {
+                if include_weapon {
+                    let best_w = (9u16..45)
+                        .filter_map(|s| {
+                            let &(id, cnt) = player_inventory.get(&s)?;
+                            if cnt > 0 {
+                                weapon_tier(id).map(|t| (s, id, t))
+                            } else {
+                                None
+                            }
+                        })
+                        .max_by_key(|&(_, _, t)| t);
+                    if let Some((best_slot, id, _)) = best_w {
+                        task.notes.push(mc_item_name(id).replace('_', " "));
+                        if best_slot != 36 {
+                            mc.send_control(McControlCommand::SwapSlot {
+                                container_id: 0,
+                                state_id: 0,
+                                slot: best_slot as i16,
+                                button: 0,
+                            });
+                        }
+                        intent.desired_slot = Some(1);
+                    }
+                }
+                step = 6;
+                task.wait_ticks = 2;
+            }
+            _ => {
+                if !task.notes.is_empty() {
+                    mc.send_chat(format!("equipped {} from inventory", task.notes.join(", ")));
+                } else {
+                    let wearing_any = (5u16..=8).any(|s| {
+                        player_inventory
+                            .get(&s)
+                            .map_or(false, |&(id, cnt)| id > 0 && cnt > 0)
+                    });
+                    if wearing_any {
+                        mc.send_chat("already wearing the best armor in my inventory".to_string());
+                    } else if !self.known_shulkers.is_empty() {
+                        mc.send_chat("no armor in my inventory right now (there's a shulker nearby if you want me to loot it)".to_string());
+                    } else {
+                        mc.send_chat("no armor in my inventory right now".to_string());
+                    }
+                }
+                self.active_directive = BotDirective::StopHold;
+                done = true;
+            }
+        }
+
+        *rationale_text = format!("Equipping from inventory (step={step})");
+        if !done {
+            task.kind = InventoryTaskKind::EquipArmor {
+                step,
+                sub,
+                held_slot,
+                filter: filter.clone(),
+                include_offhand,
+                include_weapon,
+            };
+            self.inv_task = Some(task);
+        }
+    }
+
+    fn step_unequip_armor(
+        &mut self,
+        player_inventory: &HashMap<u16, (i32, i32)>,
+        mc: &McClientHandle,
+        filter: Option<String>,
+        rationale_text: &mut String,
+    ) {
+        if self.inv_task.is_none() {
+            self.inv_task = Some(InventoryTask {
+                kind: InventoryTaskKind::UnequipArmor { step: 0, filter },
+                wait_ticks: 0,
+                notes: Vec::new(),
+            });
+        }
+        let Some(mut task) = self.inv_task.take() else {
+            return;
+        };
+        let InventoryTaskKind::UnequipArmor {
+            mut step,
+            ref filter,
+        } = task.kind
+        else {
+            return;
+        };
+        if task.wait_ticks > 0 {
+            task.wait_ticks -= 1;
+            self.inv_task = Some(task);
+            return;
+        }
+        if step < 4 {
+            let armor_slot = 5 + step as u16;
+            if let Some(&(id, cnt)) = player_inventory.get(&armor_slot) {
+                if id > 0 && cnt > 0 && filter.as_deref().map_or(true, |f| item_matches_query(id, f)) {
+                    task.notes.push(mc_item_name(id).replace('_', " "));
+                    mc.send_control(McControlCommand::QuickMoveSlot {
+                        container_id: 0,
+                        state_id: 0,
+                        slot: armor_slot as i16,
+                    });
+                    task.wait_ticks = 2;
+                }
+            }
+            step += 1;
+            task.kind = InventoryTaskKind::UnequipArmor {
+                step,
+                filter: filter.clone(),
+            };
+            self.inv_task = Some(task);
+            *rationale_text = "Unequipping armor".to_string();
+        } else {
+            if task.notes.is_empty() {
+                mc.send_chat("wasn't wearing matching armor".to_string());
+            } else {
+                mc.send_chat(format!("took off {}", task.notes.join(", ")));
+            }
+            self.active_directive = BotDirective::StopHold;
+            *rationale_text = "Finished unequipping armor".to_string();
+        }
+    }
+
+    fn step_organize_inventory(
+        &mut self,
+        player_inventory: &HashMap<u16, (i32, i32)>,
+        mc: &McClientHandle,
+        rationale_text: &mut String,
+    ) {
+        if self.inv_task.is_none() {
+            self.inv_task = Some(InventoryTask {
+                kind: InventoryTaskKind::Organize { step: 0 },
+                wait_ticks: 0,
+                notes: Vec::new(),
+            });
+        }
+        let Some(mut task) = self.inv_task.take() else {
+            return;
+        };
+        let InventoryTaskKind::Organize { mut step } = task.kind else {
+            return;
+        };
+        if task.wait_ticks > 0 {
+            task.wait_ticks -= 1;
+            self.inv_task = Some(task);
+            return;
+        }
+        // step 0..=7 maps best role items to hotbar slots 1..9 & offhand
+        let target: Option<(u16, i8)> = match step {
+            0 => (9u16..45)
+                .filter(|s| player_inventory.get(s).map_or(false, |&(id, c)| c > 0 && mc_item_name(id).ends_with("_sword")))
+                .max_by_key(|s| weapon_tier(player_inventory[s].0).unwrap_or(0))
+                .map(|s| (s, 0)),
+            1 => (9u16..45)
+                .filter(|s| player_inventory.get(s).map_or(false, |&(id, c)| c > 0 && mc_item_name(id).ends_with("_axe")))
+                .max_by_key(|s| weapon_tier(player_inventory[s].0).unwrap_or(0))
+                .map(|s| (s, 1)),
+            2 => (9u16..45)
+                .filter(|s| player_inventory.get(s).map_or(false, |&(id, c)| c > 0 && matches!(id, 922 | 1370 | 1082)))
+                .next()
+                .map(|s| (s, 2)),
+            3 => (9u16..45)
+                .filter(|s| player_inventory.get(s).map_or(false, |&(id, c)| c > 0 && food_nutrition_tier(id).is_some()))
+                .max_by_key(|s| food_nutrition_tier(player_inventory[s].0).unwrap_or(0))
+                .map(|s| (s, 3)),
+            4 => (9u16..45)
+                .filter(|s| player_inventory.get(s).map_or(false, |&(id, c)| c > 0 && id == 1144))
+                .next()
+                .map(|s| (s, 5)),
+            5 => (9u16..45)
+                .filter(|s| player_inventory.get(s).map_or(false, |&(id, c)| c > 0 && id == 1041))
+                .next()
+                .map(|s| (s, 6)),
+            6 => (9u16..45)
+                .filter(|s| player_inventory.get(s).map_or(false, |&(id, c)| c > 0 && matches!(id, 62..=74 | 349)))
+                .next()
+                .map(|s| (s, 7)),
+            7 => (9u16..45)
+                .filter(|s| player_inventory.get(s).map_or(false, |&(id, c)| c > 0 && matches!(id, 1333 | 1325)))
+                .next()
+                .map(|s| (s, 40)),
+            _ => None,
+        };
+        if let Some((slot, button)) = target {
+            let expected_slot = if button == 40 { 45 } else { 36 + button as u16 };
+            if slot != expected_slot {
+                mc.send_control(McControlCommand::SwapSlot {
+                    container_id: 0,
+                    state_id: 0,
+                    slot: slot as i16,
+                    button,
+                });
+                task.wait_ticks = 2;
+            }
+        }
+        if step < 8 {
+            step += 1;
+            task.kind = InventoryTaskKind::Organize { step };
+            self.inv_task = Some(task);
+        } else {
+            mc.send_chat("sorted hotbar and offhand".to_string());
+            self.active_directive = BotDirective::StopHold;
+        }
+        *rationale_text = format!("Organizing inventory (step={step})");
+    }
+
+    fn step_eat_food(
+        &mut self,
+        player_inventory: &HashMap<u16, (i32, i32)>,
+        prefer_gapple: bool,
+        mc: &McClientHandle,
+        intent: &mut MotorIntent,
+        rationale_text: &mut String,
+    ) {
+        if self.inv_task.is_none() {
+            let best_food = (9u16..45)
+                .filter_map(|s| {
+                    let &(id, cnt) = player_inventory.get(&s)?;
+                    if cnt <= 0 {
+                        return None;
+                    }
+                    let tier = food_nutrition_tier(id)?;
+                    let bonus = if prefer_gapple && (id == 1014 || id == 1015) { 20 } else { 0 };
+                    Some((s, id, tier + bonus))
+                })
+                .max_by_key(|&(_, _, score)| score);
+
+            if let Some((slot, _id, _)) = best_food {
+                let target_hb = if (36..=44).contains(&slot) {
+                    (slot - 35) as u8
+                } else {
+                    mc.send_control(McControlCommand::SwapSlot {
+                        container_id: 0,
+                        state_id: 0,
+                        slot: slot as i16,
+                        button: 3,
+                    });
+                    4
+                };
+                intent.desired_slot = Some(target_hb);
+                mc.send_control(McControlCommand::SelectSlot { slot: target_hb });
+                mc.send_control(McControlCommand::UseHeldItem { hand: 0 });
+                self.inv_task = Some(InventoryTask {
+                    kind: InventoryTaskKind::Eat {
+                        eating_ticks: 0,
+                        prefer_gapple,
+                    },
+                    wait_ticks: 0,
+                    notes: Vec::new(),
+                });
+                *rationale_text = "Started eating food".to_string();
+                return;
+            } else {
+                mc.send_chat("out of food right now".to_string());
+                self.active_directive = BotDirective::StopHold;
+                *rationale_text = "No food in inventory".to_string();
+                return;
+            }
+        }
+        let Some(mut task) = self.inv_task.take() else {
+            return;
+        };
+        if let InventoryTaskKind::Eat {
+            mut eating_ticks,
+            prefer_gapple: pg,
+        } = task.kind
+        {
+            eating_ticks += 1;
+            if eating_ticks >= 52 {
+                mc.send_control(McControlCommand::StopUsingItem);
+                self.active_directive = BotDirective::StopHold;
+                *rationale_text = "Finished eating".to_string();
+            } else {
+                task.kind = InventoryTaskKind::Eat {
+                    eating_ticks,
+                    prefer_gapple: pg,
+                };
+                self.inv_task = Some(task);
+                *rationale_text = format!("Eating ({eating_ticks}/52)");
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_container_action(
+        &mut self,
+        player: &OwnPlayerState,
+        open_container: &Option<OpenContainerState>,
+        player_inventory: &HashMap<u16, (i32, i32)>,
+        chunks_ref: Option<&ChunkWorld>,
+        env_ref: Option<&EnvironmentSense>,
+        kind: ContainerKind,
+        op: ContainerOp,
+        item_query: Option<String>,
+        mc: &McClientHandle,
+        intent: &mut MotorIntent,
+        rationale_text: &mut String,
+    ) {
+        let Some(chunks) = chunks_ref else {
+            mc.send_chat("chunks not loaded yet, give me a sec".to_string());
+            self.active_directive = BotDirective::StopHold;
+            return;
+        };
+
+        if self.container_task.is_none() {
+            let block_kind = match kind {
+                ContainerKind::EnderChest => BlockKind::EnderChest,
+                ContainerKind::Chest => BlockKind::Chest,
+                ContainerKind::Shulker => BlockKind::Shulker,
+            };
+            if let Some(pos) = chunks.find_nearest_block(player.position, block_kind, 24) {
+                self.container_task = Some(ContainerTask {
+                    op,
+                    item_query,
+                    target_pos: pos,
+                    phase: ContainerPhase::Approach,
+                });
+            } else if kind == ContainerKind::EnderChest {
+                if let Some((slot, _)) = player_inventory
+                    .iter()
+                    .find(|(_, &(id, cnt))| id == 467 && cnt > 0)
+                {
+                    if let Some(spot) = chunks.find_adjacent_place_spot(player.position) {
+                        if (*slot) >= 36 && (*slot) <= 44 {
+                            intent.desired_slot = Some(((*slot) - 35) as u8);
+                        } else {
+                            mc.send_control(McControlCommand::SwapSlot {
+                                container_id: 0,
+                                state_id: 0,
+                                slot: *slot as i16,
+                                button: 7,
+                            });
+                            intent.desired_slot = Some(8);
+                        }
+                        let (yaw, pitch) = look_angles(
+                            player.eye_position(),
+                            Vec3::new(spot[0] as f32 + 0.5, spot[1] as f32, spot[2] as f32 + 0.5),
+                        );
+                        intent.target_yaw_deg = Some(yaw);
+                        intent.target_pitch_deg = Some(pitch);
+                        mc.send_control(McControlCommand::PlaceBlockAt {
+                            x: spot[0],
+                            y: spot[1] - 1,
+                            z: spot[2],
+                            face: 1,
+                        });
+                        self.container_task = Some(ContainerTask {
+                            op,
+                            item_query,
+                            target_pos: spot,
+                            phase: ContainerPhase::PlaceWait(0),
+                        });
+                        *rationale_text = "Placing ender chest from inventory".to_string();
+                        return;
+                    }
+                }
+                mc.send_chat("don't see an ender chest nearby and don't have one on me".to_string());
+                self.active_directive = BotDirective::StopHold;
+                return;
+            } else {
+                let lbl = if kind == ContainerKind::Shulker { "shulker" } else { "chest" };
+                mc.send_chat(format!("don't see any {lbl} nearby"));
+                self.active_directive = BotDirective::StopHold;
+                return;
+            }
+        }
+
+        let Some(mut task) = self.container_task.take() else {
+            return;
+        };
+        let eye = player.eye_position();
+        let center = Vec3::new(
+            task.target_pos[0] as f32 + 0.5,
+            task.target_pos[1] as f32 + 0.5,
+            task.target_pos[2] as f32 + 0.5,
+        );
+        let mut keep = true;
+
+        match task.phase {
+            ContainerPhase::PlaceWait(t) => {
+                if t >= 4 {
+                    task.phase = ContainerPhase::Approach;
+                } else {
+                    task.phase = ContainerPhase::PlaceWait(t + 1);
+                }
+            }
+            ContainerPhase::Approach => {
+                let dist = eye.distance(center);
+                if dist > 3.2 {
+                    *intent = self.chunk_nav.step_toward(player, chunks, env_ref, center, dist > 4.5);
+                    *rationale_text = format!("Walking to container at {:?} ({dist:.1}m)", task.target_pos);
+                } else {
+                    let (yaw, pitch) = look_angles(eye, center);
+                    intent.target_yaw_deg = Some(yaw);
+                    intent.target_pitch_deg = Some(pitch);
+                    mc.send_control(McControlCommand::OpenBlock {
+                        x: task.target_pos[0],
+                        y: task.target_pos[1],
+                        z: task.target_pos[2],
+                    });
+                    task.phase = ContainerPhase::Opening(0);
+                }
+            }
+            ContainerPhase::Opening(t) => {
+                if let Some(oc) = open_container.as_ref().filter(|c| c.container_id != 0) {
+                    let container_slots: i16 = match oc.menu_type {
+                        0 => 9,
+                        1 => 18,
+                        2 | 20 => 27,
+                        3 => 36,
+                        4 => 45,
+                        5 => 54,
+                        _ => 27,
+                    };
+                    if task.op == ContainerOp::Inspect {
+                        let mut counts: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
+                        for s in 0..(container_slots as u16) {
+                            if let Some(&(id, cnt)) = oc.slots.get(&s) {
+                                if id > 0 && cnt > 0 {
+                                    *counts.entry(mc_item_name(id).replace('_', " ")).or_insert(0) += cnt;
+                                }
+                            }
+                        }
+                        if counts.is_empty() {
+                            mc.send_chat("looks empty inside".to_string());
+                        } else {
+                            let desc: Vec<String> = counts
+                                .into_iter()
+                                .take(6)
+                                .map(|(n, c)| if c > 1 { format!("{c}x {n}") } else { n })
+                                .collect();
+                            mc.send_chat(format!("inside: {}", desc.join(", ")));
+                        }
+                        task.phase = ContainerPhase::Closing(oc.container_id, 0);
+                    } else {
+                        let start = if task.op == ContainerOp::Deposit { container_slots } else { 0 };
+                        task.phase = ContainerPhase::Transfer {
+                            container_id: oc.container_id,
+                            container_slots,
+                            cursor: start,
+                            wait: 0,
+                            moved: 0,
+                        };
+                    }
+                } else if t > 45 {
+                    mc.send_chat("couldn't open that container (might be blocked)".to_string());
+                    self.active_directive = BotDirective::StopHold;
+                    keep = false;
+                } else {
+                    task.phase = ContainerPhase::Opening(t + 1);
+                }
+            }
+            ContainerPhase::Transfer {
+                container_id,
+                container_slots,
+                mut cursor,
+                mut wait,
+                mut moved,
+            } => {
+                if wait > 0 {
+                    wait -= 1;
+                    task.phase = ContainerPhase::Transfer {
+                        container_id,
+                        container_slots,
+                        cursor,
+                        wait,
+                        moved,
+                    };
+                } else {
+                    let end = if task.op == ContainerOp::Deposit {
+                        container_slots + 36
+                    } else {
+                        container_slots
+                    };
+                    let mut sent_click = false;
+                    while cursor < end {
+                        let slot_idx = cursor;
+                        cursor += 1;
+                        let item_in_slot = open_container
+                            .as_ref()
+                            .and_then(|oc| oc.slots.get(&(slot_idx as u16)).copied())
+                            .or_else(|| {
+                                if task.op == ContainerOp::Deposit && slot_idx >= container_slots {
+                                    let p_slot = 9 + (slot_idx - container_slots) as u16;
+                                    player_inventory.get(&p_slot).copied()
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some((id, cnt)) = item_in_slot {
+                            if id > 0 && cnt > 0 {
+                                let matches = if let Some(ref q) = task.item_query {
+                                    item_matches_query(id, q)
+                                } else if task.op == ContainerOp::Deposit {
+                                    armor_piece_info(id).is_none()
+                                        && weapon_tier(id).is_none()
+                                        && !matches!(id, 1333 | 1014 | 1015 | 1144)
+                                } else {
+                                    armor_piece_info(id).is_some()
+                                        || weapon_tier(id).is_some()
+                                        || food_nutrition_tier(id).is_some()
+                                        || matches!(id, 1333 | 1144 | 349 | 1312 | 1428 | 1321 | 1325)
+                                };
+                                if matches {
+                                    let state_id = open_container
+                                        .as_ref()
+                                        .filter(|c| c.container_id == container_id)
+                                        .map(|c| c.state_id)
+                                        .unwrap_or(0);
+                                    mc.send_control(McControlCommand::QuickMoveSlot {
+                                        container_id,
+                                        state_id,
+                                        slot: slot_idx,
+                                    });
+                                    moved += 1;
+                                    sent_click = true;
+                                    wait = 2;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if sent_click && cursor < end {
+                        task.phase = ContainerPhase::Transfer {
+                            container_id,
+                            container_slots,
+                            cursor,
+                            wait,
+                            moved,
+                        };
+                    } else {
+                        let msg = if moved > 0 {
+                            if task.op == ContainerOp::Deposit {
+                                format!("stashed {moved} stack(s) away")
+                            } else {
+                                format!("grabbed {moved} stack(s)")
+                            }
+                        } else {
+                            "nothing matching to move".to_string()
+                        };
+                        mc.send_chat(msg);
+                        task.phase = ContainerPhase::Closing(container_id, 0);
+                    }
+                }
+            }
+            ContainerPhase::Closing(cid, w) => {
+                if w == 0 {
+                    mc.send_control(McControlCommand::CloseContainer { container_id: cid });
+                }
+                if w >= 2 {
+                    self.active_directive = BotDirective::StopHold;
+                    keep = false;
+                } else {
+                    task.phase = ContainerPhase::Closing(cid, w + 1);
+                }
+            }
+        }
+
+        if keep {
+            self.container_task = Some(task);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_craft_item(
+        &mut self,
+        player: &OwnPlayerState,
+        open_container: &Option<OpenContainerState>,
+        player_inventory: &HashMap<u16, (i32, i32)>,
+        chunks_ref: Option<&ChunkWorld>,
+        env_ref: Option<&EnvironmentSense>,
+        item_query: &str,
+        count: u8,
+        mc: &McClientHandle,
+        intent: &mut MotorIntent,
+        rationale_text: &mut String,
+    ) {
+        if self.craft_task.is_none() {
+            let nearby_table = chunks_ref
+                .and_then(|c| c.find_nearest_block(player.position, BlockKind::CraftingTable, 18));
+            match crafting::plan_craft_steps(
+                item_query,
+                count.max(1) as i32,
+                player_inventory,
+                nearby_table.is_some(),
+            ) {
+                Ok((steps, needs_table)) => {
+                    let phase = if needs_table && nearby_table.is_some() {
+                        CraftPhase::ApproachTable
+                    } else if steps.first().is_some_and(|s| s.grid.is_3x3()) && nearby_table.is_none() {
+                        CraftPhase::NeedTablePlace(0)
+                    } else {
+                        CraftPhase::Execute {
+                            step_idx: 0,
+                            rep: 0,
+                            cell_idx: 0,
+                            sub: 0,
+                            wait: 0,
+                            held_src_slot: None,
+                        }
+                    };
+                    self.craft_task = Some(CraftingTask {
+                        steps,
+                        table_pos: nearby_table,
+                        phase,
+                    });
+                }
+                Err(err_msg) => {
+                    mc.send_chat(err_msg);
+                    self.active_directive = BotDirective::StopHold;
+                    return;
+                }
+            }
+        }
+
+        let Some(mut task) = self.craft_task.take() else {
+            return;
+        };
+        let mut keep = true;
+        let eye = player.eye_position();
+
+        match task.phase {
+            CraftPhase::NeedTablePlace(w) => {
+                if w == 0 {
+                    let table_slot = (9u16..45).find(|s| {
+                        player_inventory
+                            .get(s)
+                            .map_or(false, |&(id, cnt)| id == 360 && cnt > 0)
+                    });
+                    if let (Some(slot), Some(chunks)) = (table_slot, chunks_ref) {
+                        if let Some(spot) = chunks.find_adjacent_place_spot(player.position) {
+                            if (36..=44).contains(&slot) {
+                                intent.desired_slot = Some((slot - 35) as u8);
+                            } else {
+                                mc.send_control(McControlCommand::SwapSlot {
+                                    container_id: 0,
+                                    state_id: 0,
+                                    slot: slot as i16,
+                                    button: 7,
+                                });
+                                intent.desired_slot = Some(8);
+                            }
+                            let (yaw, pitch) = look_angles(
+                                eye,
+                                Vec3::new(spot[0] as f32 + 0.5, spot[1] as f32, spot[2] as f32 + 0.5),
+                            );
+                            intent.target_yaw_deg = Some(yaw);
+                            intent.target_pitch_deg = Some(pitch);
+                            mc.send_control(McControlCommand::PlaceBlockAt {
+                                x: spot[0],
+                                y: spot[1] - 1,
+                                z: spot[2],
+                                face: 1,
+                            });
+                            task.table_pos = Some(spot);
+                            task.phase = CraftPhase::NeedTablePlace(1);
+                        } else {
+                            mc.send_chat("no spot right next to me to place a crafting table".to_string());
+                            self.active_directive = BotDirective::StopHold;
+                            keep = false;
+                        }
+                    } else {
+                        mc.send_chat("need a crafting table to craft that".to_string());
+                        self.active_directive = BotDirective::StopHold;
+                        keep = false;
+                    }
+                } else if w >= 4 {
+                    task.phase = CraftPhase::ApproachTable;
+                } else {
+                    task.phase = CraftPhase::NeedTablePlace(w + 1);
+                }
+            }
+            CraftPhase::ApproachTable => {
+                if let (Some(pos), Some(chunks)) = (task.table_pos, chunks_ref) {
+                    let center = Vec3::new(pos[0] as f32 + 0.5, pos[1] as f32 + 0.5, pos[2] as f32 + 0.5);
+                    let dist = eye.distance(center);
+                    if dist > 3.2 {
+                        *intent = self.chunk_nav.step_toward(player, chunks, env_ref, center, dist > 4.5);
+                    } else {
+                        let (yaw, pitch) = look_angles(eye, center);
+                        intent.target_yaw_deg = Some(yaw);
+                        intent.target_pitch_deg = Some(pitch);
+                        mc.send_control(McControlCommand::OpenBlock {
+                            x: pos[0],
+                            y: pos[1],
+                            z: pos[2],
+                        });
+                        task.phase = CraftPhase::OpenTable(0);
+                    }
+                } else {
+                    mc.send_chat("couldn't locate crafting table".to_string());
+                    self.active_directive = BotDirective::StopHold;
+                    keep = false;
+                }
+            }
+            CraftPhase::OpenTable(t) => {
+                if let Some(oc) = open_container.as_ref().filter(|c| c.container_id != 0 && c.menu_type == 12) {
+                    let _ = oc;
+                    task.phase = CraftPhase::Execute {
+                        step_idx: 0,
+                        rep: 0,
+                        cell_idx: 0,
+                        sub: 0,
+                        wait: 0,
+                        held_src_slot: None,
+                    };
+                } else if t > 45 {
+                    mc.send_chat("couldn't open crafting table".to_string());
+                    self.active_directive = BotDirective::StopHold;
+                    keep = false;
+                } else {
+                    task.phase = CraftPhase::OpenTable(t + 1);
+                }
+            }
+            CraftPhase::Execute {
+                mut step_idx,
+                mut rep,
+                mut cell_idx,
+                mut sub,
+                mut wait,
+                mut held_src_slot,
+            } => {
+                if wait > 0 {
+                    wait -= 1;
+                    task.phase = CraftPhase::Execute {
+                        step_idx,
+                        rep,
+                        cell_idx,
+                        sub,
+                        wait,
+                        held_src_slot,
+                    };
+                } else if step_idx >= task.steps.len() {
+                    let done_name = task
+                        .steps
+                        .last()
+                        .map(|s| s.recipe_name.replace('_', " "))
+                        .unwrap_or_else(|| item_query.to_string());
+                    mc.send_chat(format!("crafted {done_name}!"));
+                    if let Some(oc) = open_container.as_ref().filter(|c| c.container_id != 0) {
+                        task.phase = CraftPhase::Closing(oc.container_id, 0);
+                    } else {
+                        self.active_directive = BotDirective::StopHold;
+                        keep = false;
+                    }
+                } else {
+                    let step = task.steps[step_idx].clone();
+                    // Transition from 2x2 sub-steps (e.g., crafted crafting_table) to 3x3 table if needed
+                    let table_open = open_container
+                        .as_ref()
+                        .is_some_and(|c| c.container_id != 0 && c.menu_type == 12);
+                    if step.grid.is_3x3() && !table_open {
+                        if task.table_pos.is_some() {
+                            task.phase = CraftPhase::ApproachTable;
+                        } else {
+                            task.phase = CraftPhase::NeedTablePlace(0);
+                        }
+                    } else {
+                        let (cid, sid, inv_range_start, inv_map): (i32, i32, u16, &HashMap<u16, (i32, i32)>) =
+                            if step.grid.is_3x3() {
+                                let oc = open_container.as_ref().unwrap();
+                                (oc.container_id, oc.state_id, 10, &oc.slots)
+                            } else {
+                                (0, 0, 9, player_inventory)
+                            };
+                        let cells = step.grid.cells();
+                        while cell_idx < cells.len() && cells[cell_idx].is_none() {
+                            cell_idx += 1;
+                        }
+                        if cell_idx >= cells.len() {
+                            // Collect crafted item from slot 0
+                            mc.send_control(McControlCommand::QuickMoveSlot {
+                                container_id: cid,
+                                state_id: sid,
+                                slot: 0,
+                            });
+                            rep += 1;
+                            cell_idx = 0;
+                            sub = 0;
+                            held_src_slot = None;
+                            wait = 3;
+                            if rep >= step.times {
+                                step_idx += 1;
+                                rep = 0;
+                            }
+                            task.phase = CraftPhase::Execute {
+                                step_idx,
+                                rep,
+                                cell_idx,
+                                sub,
+                                wait,
+                                held_src_slot,
+                            };
+                        } else {
+                            let needed: Ingredient = cells[cell_idx].unwrap();
+                            let grid_slot = 1 + cell_idx as i16;
+                            if sub == 0 {
+                                let src = (inv_range_start..(inv_range_start + 36)).find(|s| {
+                                    inv_map
+                                        .get(s)
+                                        .map_or(false, |&(id, c)| c > 0 && needed.matches_item(id))
+                                });
+                                if let Some(src_u16) = src {
+                                    mc.send_control(McControlCommand::PickupSlot {
+                                        container_id: cid,
+                                        state_id: sid,
+                                        slot: src_u16 as i16,
+                                        button: 0,
+                                    });
+                                    held_src_slot = Some(src_u16 as i16);
+                                    sub = 1;
+                                    wait = 2;
+                                    task.phase = CraftPhase::Execute {
+                                        step_idx,
+                                        rep,
+                                        cell_idx,
+                                        sub,
+                                        wait,
+                                        held_src_slot,
+                                    };
+                                } else {
+                                    mc.send_chat("ran out of ingredients mid-craft".to_string());
+                                    self.active_directive = BotDirective::StopHold;
+                                    keep = false;
+                                }
+                            } else if sub == 1 {
+                                mc.send_control(McControlCommand::PickupSlot {
+                                    container_id: cid,
+                                    state_id: sid,
+                                    slot: grid_slot,
+                                    button: 1,
+                                });
+                                sub = 2;
+                                wait = 2;
+                                task.phase = CraftPhase::Execute {
+                                    step_idx,
+                                    rep,
+                                    cell_idx,
+                                    sub,
+                                    wait,
+                                    held_src_slot,
+                                };
+                            } else {
+                                if let Some(ret_slot) = held_src_slot {
+                                    let had_more = inv_map
+                                        .get(&(ret_slot as u16))
+                                        .map_or(false, |&(_, c)| c > 0);
+                                    // If PickupSlot(0) lifted all items and placed 1, remaining cursor count isn't in inv_map; returning click is safe on empty slot!
+                                    let _ = had_more;
+                                    mc.send_control(McControlCommand::PickupSlot {
+                                        container_id: cid,
+                                        state_id: sid,
+                                        slot: ret_slot,
+                                        button: 0,
+                                    });
+                                }
+                                held_src_slot = None;
+                                sub = 0;
+                                cell_idx += 1;
+                                wait = 2;
+                                task.phase = CraftPhase::Execute {
+                                    step_idx,
+                                    rep,
+                                    cell_idx,
+                                    sub,
+                                    wait,
+                                    held_src_slot,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            CraftPhase::Closing(cid, w) => {
+                if w == 0 {
+                    mc.send_control(McControlCommand::CloseContainer { container_id: cid });
+                }
+                if w >= 2 {
+                    self.active_directive = BotDirective::StopHold;
+                    keep = false;
+                } else {
+                    task.phase = CraftPhase::Closing(cid, w + 1);
+                }
+            }
+        }
+
+        if let Some(ref _t) = self.craft_task {
+            // noop
+        } else if keep {
+            *rationale_text = format!("Crafting {item_query}");
+            self.craft_task = Some(task);
         }
     }
 

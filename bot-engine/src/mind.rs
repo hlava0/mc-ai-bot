@@ -356,44 +356,30 @@ impl MindStore {
             .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
             .collect();
         if clean.is_empty() {
-            return truncate_under_limit(
-                &format!("[{}] Standing by.", self.mind.persona.codename),
-                MAX_CHAT_LEN,
-            );
+            return truncate_under_limit("chilling right here.", MAX_CHAT_LEN);
         }
 
-        let codename = self.mind.persona.codename.trim();
-        let lower_clean = clean.to_lowercase();
-        let lower_code = codename.to_lowercase();
-        let already_prefixed = !codename.is_empty()
-            && (lower_clean.starts_with(&format!("[{lower_code}]"))
-                || lower_clean.starts_with(&format!("{lower_code}:"))
-                || lower_clean.starts_with(&format!("i'm {lower_code}"))
-                || lower_clean.starts_with(&format!("i am {lower_code}")));
-
-        if already_prefixed || codename.is_empty() {
-            return truncate_under_limit(&clean, MAX_CHAT_LEN);
-        }
+        // Strip any robotic "[Codename] " prefix so the bot speaks like a real player.
+        let without_bracket = if clean.starts_with('[') {
+            clean
+                .split_once(']')
+                .map(|(_, rest)| rest.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(clean)
+        } else {
+            clean
+        };
 
         let style = self.mind.persona.speech_style.to_lowercase();
         let styled = if style.contains("fierce") || style.contains("bold") {
-            let trimmed_end = clean.trim_end_matches('.');
+            let trimmed_end = without_bracket.trim_end_matches('.');
             if trimmed_end.ends_with('!') || trimmed_end.ends_with('?') {
-                format!("[{codename}] {trimmed_end}")
+                trimmed_end.to_string()
             } else {
-                format!("[{codename}] {trimmed_end}!")
-            }
-        } else if style.contains("stoic") || style.contains("steady") {
-            if lower_clean.starts_with("copy")
-                || lower_clean.starts_with("holding")
-                || lower_clean.starts_with("ok")
-            {
-                format!("[{codename}] {clean}")
-            } else {
-                format!("[{codename}] Copy — {clean}")
+                format!("{trimmed_end}!")
             }
         } else {
-            format!("[{codename}] {clean}")
+            without_bracket
         };
 
         truncate_under_limit(&styled, MAX_CHAT_LEN)

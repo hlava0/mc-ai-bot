@@ -1,3 +1,5 @@
+pub mod combat_engine;
+pub mod crafting;
 pub mod input;
 pub mod knowledge;
 pub mod legitimacy;
